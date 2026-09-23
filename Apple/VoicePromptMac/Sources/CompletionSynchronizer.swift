@@ -45,6 +45,8 @@ final class CompletionSynchronizer: ObservableObject {
     @Published private(set) var liveError: String?
     @Published private(set) var deletingTranscriptIDs: Set<UUID> = []
     @Published private(set) var deletionError: String?
+    @Published private(set) var processingTranscriptIDs: Set<UUID> = []
+    @Published private(set) var processingError: String?
     @Published private(set) var pasteError: String?
     private let client: APIClient
     private let credentials: any CredentialProvider
@@ -158,6 +160,8 @@ final class CompletionSynchronizer: ObservableObject {
         deletingTranscriptIDs = []
         deletedTranscriptIDs = []
         deletionError = nil
+        processingTranscriptIDs = []
+        processingError = nil
         connected = false
         isSignedIn = false
         lastError = nil
@@ -178,6 +182,7 @@ final class CompletionSynchronizer: ObservableObject {
         isSyncing = true
         defer { isSyncing = false }
         let current = generation
+        let initialIDs = Set(history.map(\.id))
         do {
             _ = try await credentials.accessToken()
             guard generation == current else { return }
@@ -199,12 +204,15 @@ final class CompletionSynchronizer: ObservableObject {
                 }
             }
             guard generation == current, !Task.isCancelled else { return }
-            history = fetched.filter { !deletedTranscriptIDs.contains($0.id) }
+            let receivedDuringSync = history.filter { !initialIDs.contains($0.id) }
+            let fetchedIDs = Set(fetched.map(\.id))
+            history = (fetched + receivedDuringSync.filter { !fetchedIDs.contains($0.id) })
+                .filter { !deletedTranscriptIDs.contains($0.id) }
                 .sorted { $0.createdAt > $1.createdAt }
             copied = copied.intersection(Set(history.map(\.id)))
             connected = true
             lastError = nil
-            if automaticallyCopyNewest, let newest = history.first,
+            if automaticallyCopyNewest, let newest = history.first(where: { !$0.isMeetingSummary }),
                !copied.contains(newest.id), !deletingTranscriptIDs.contains(newest.id) {
                 copy(newest)
                 await notifications.completed()
@@ -275,6 +283,39 @@ final class CompletionSynchronizer: ObservableObject {
         deletionError = nil
     }
 
+    func summarize(_ transcript: Transcript) async {
+        guard !transcript.isMeetingSummary,
+              !processingTranscriptIDs.contains(transcript.id),
+              !deletingTranscriptIDs.contains(transcript.id) else { return }
+        let current = generation
+        processingTranscriptIDs.insert(transcript.id)
+        processingError = nil
+        defer {
+            if generation == current { processingTranscriptIDs.remove(transcript.id) }
+        }
+        do {
+            let summary = try await client.summarizeTranscript(id: transcript.id)
+            guard generation == current else { return }
+            history.removeAll { $0.id == summary.id }
+            history.append(summary)
+            history.sort { $0.createdAt > $1.createdAt }
+        } catch {
+            guard generation == current else { return }
+            processingError = "Could not summarize the transcript: \(error.localizedDescription) Retry using its processing button."
+            if case APIClient.Error.server(status: 401, detail: _) = error {
+                report(error)
+            } else if case EntraCredentialProvider.Error.signInRequired = error {
+                report(error)
+            } else {
+                logger.error("Meeting summary failed: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    func dismissProcessingError() {
+        processingError = nil
+    }
+
     func receiveCompletion(id: UUID) async {
         guard isSignedIn, !copied.contains(id),
               !deletedTranscriptIDs.contains(id), !deletingTranscriptIDs.contains(id) else { return }
@@ -288,8 +329,10 @@ final class CompletionSynchronizer: ObservableObject {
             history.sort { $0.createdAt > $1.createdAt }
             connected = true
             lastError = nil
-            copy(transcript)
-            await notifications.completed()
+            if !transcript.isMeetingSummary {
+                copy(transcript)
+                await notifications.completed()
+            }
         } catch is CancellationError {
             return
         } catch APIClient.Error.server(status: 404, detail: _) {

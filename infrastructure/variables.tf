@@ -96,6 +96,12 @@ variable "cleanup_deployment" {
   description = "Existing cleanup deployment name."
 }
 
+variable "summary_deployment" {
+  type        = string
+  default     = "gpt-6-sol"
+  description = "Existing Foundry deployment used to summarize meeting transcripts."
+}
+
 variable "cleanup_temperature" {
   type        = number
   default     = null

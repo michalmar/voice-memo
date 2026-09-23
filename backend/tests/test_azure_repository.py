@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -161,6 +162,23 @@ async def test_history_lists_old_and_new_metadata_without_downloading_bodies(rep
     assert [item.id for item in await repository.list_transcripts("owner-a", new.created_at)] == [new.id]
     assert await repository.get_transcript("owner-a", old.id) == old
     assert repository.transcript_blobs.downloads == []
+
+
+@pytest.mark.asyncio
+async def test_meeting_summary_kind_and_source_survive_azure_metadata_round_trip(repository):
+    source = record()
+    summary = record(
+        "## Topics\n- Planning", kind="meeting_summary",
+        source_transcript_id=source.id, refined=None,
+    )
+    await repository.save_transcript(source)
+    await repository.save_transcript(summary)
+    assert await repository.get_transcript(summary.owner, summary.id) == summary
+    records = await repository.list_transcripts(summary.owner, source.created_at)
+    assert records[0].kind == "meeting_summary"
+    assert records[0].source_transcript_id == source.id
+    await repository.delete_transcript(source.owner, source.id)
+    assert await repository.get_transcript(summary.owner, summary.id) == summary
 
 
 @pytest.mark.asyncio
@@ -372,3 +390,21 @@ def test_api_storage_failure_preserves_raw_and_refined_content_and_marks_session
         body for name, body in repository.transcript_blobs.contents.items() if name.startswith("completed/")
     ]
     assert completed == [polished.encode()]
+
+
+def test_meeting_summary_storage_failure_does_not_publish_incomplete_row(repository):
+    source = record("A private meeting transcript")
+    asyncio.run(repository.save_transcript(source))
+    summary_client = SimpleNamespace(summarize=AsyncMock(return_value="## Topics\n- Planning"))
+    client = TestClient(create_app(
+        repository, Settings(environment="test", allow_development_auth=True),
+        summary_client=summary_client,
+    ), raise_server_exceptions=False)
+    repository.transcripts.upsert_error = HttpResponseError("Table temporarily unavailable")
+    headers = {"Authorization": "Bearer dev:owner-a"}
+    response = client.post(f"/v1/transcripts/{source.id}/summarize", headers=headers)
+    assert response.status_code == 500
+    assert len(repository.transcripts.entities) == 1
+    assert client.get("/v1/transcripts", headers=headers).json()["items"][0]["id"] == str(source.id)
+    assert "## Topics\n- Planning".encode() in repository.transcript_blobs.contents.values()
+    assert len(repository.transcript_expiry.entities) == 2

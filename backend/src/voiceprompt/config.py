@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     speech_model: str = "MAI-Transcribe-2"
     speech_api_version: str = "2025-10-15"
     cleanup_deployment: str = "gpt-5.6-luna"
+    summary_deployment: str = "gpt-6-sol"
     cleanup_temperature: float | None = Field(default=None, ge=0, le=2)
     foundry_api_version: str = "2025-04-01-preview"
     web_pubsub_endpoint: str = ""

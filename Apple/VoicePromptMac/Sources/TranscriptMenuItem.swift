@@ -4,7 +4,9 @@ import VoicePromptKit
 struct TranscriptMenuItem: View {
     let transcript: Transcript
     let isDeleting: Bool
+    let isProcessing: Bool
     let copy: () -> Void
+    let process: () -> Void
     let delete: () -> Void
     @State private var copied = false
     @State private var isHovered = false
@@ -30,6 +32,10 @@ struct TranscriptMenuItem: View {
                         .multilineTextAlignment(.leading)
                         .foregroundStyle(isHighlighted ? highlightedText : .primary)
                     HStack {
+                        if transcript.isMeetingSummary {
+                            Label("Meeting summary", systemImage: "list.bullet.rectangle")
+                                .foregroundStyle(isHighlighted ? highlightedText : Color.accentColor)
+                        }
                         Text(transcript.createdAt.formatted(date: .abbreviated, time: .shortened))
                         if transcript.refined == true {
                             Image(systemName: "sparkles")
@@ -51,10 +57,36 @@ struct TranscriptMenuItem: View {
             }
             .buttonStyle(.plain)
             .disabled(isDeleting)
-            .help("Copy the full transcript to the clipboard")
-            .accessibilityLabel(transcript.markdown)
-            .accessibilityHint("Copy this transcript to the clipboard")
+            .help(transcript.isMeetingSummary
+                  ? "Copy the meeting summary to the clipboard"
+                  : "Copy the full transcript to the clipboard")
+            .accessibilityLabel(transcript.isMeetingSummary
+                                ? "Meeting summary: \(transcript.markdown)"
+                                : transcript.markdown)
+            .accessibilityHint(transcript.isMeetingSummary
+                               ? "Copy this meeting summary to the clipboard"
+                               : "Copy this transcript to the clipboard")
             .accessibilityIdentifier("history-copy-\(transcript.id)")
+
+            if !transcript.isMeetingSummary {
+                if isProcessing {
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel("Summarizing meeting transcript")
+                        .frame(width: 28)
+                } else {
+                    Button(action: process) {
+                        Image(systemName: "wand.and.stars")
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isDeleting)
+                    .foregroundStyle(isHighlighted ? highlightedText : Color.accentColor)
+                    .accessibilityLabel("Summarize meeting transcript")
+                    .accessibilityIdentifier("history-process-\(transcript.id)")
+                    .help("Summarize topics, unanswered questions, and tasks")
+                }
+            }
 
             if isDeleting {
                 ProgressView().controlSize(.small)
@@ -68,9 +100,13 @@ struct TranscriptMenuItem: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(isHighlighted ? highlightedText : .red)
-                .accessibilityLabel("Delete cloud transcript")
+                .accessibilityLabel(transcript.isMeetingSummary
+                                    ? "Delete cloud meeting summary"
+                                    : "Delete cloud transcript")
                 .accessibilityIdentifier("history-delete-\(transcript.id)")
-                .help("Delete this transcript from cloud history")
+                .help(transcript.isMeetingSummary
+                      ? "Delete this meeting summary from cloud history"
+                      : "Delete this transcript from cloud history")
             }
         }
         .padding(.horizontal, 8)

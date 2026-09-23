@@ -180,14 +180,17 @@ struct CompletionSynchronizerTests {
     }
 
     private func transcript(
-        id: UUID = UUID(), markdown: String = "A cloud transcript", refined: Bool? = nil
+        id: UUID = UUID(), markdown: String = "A cloud transcript", refined: Bool? = nil,
+        kind: String? = nil, sourceID: UUID? = nil
     ) -> String {
         let formatter = ISO8601DateFormatter()
         return """
         {"id":"\(id)","session_id":"\(UUID())",
         "created_at":"\(formatter.string(from: Date()))",
         "expires_at":"\(formatter.string(from: Date().addingTimeInterval(48 * 60 * 60)))",
-        "markdown":"\(markdown)"\(refined.map { ",\"refined\":\($0)" } ?? "")}
+        "markdown":"\(markdown)"\(refined.map { ",\"refined\":\($0)" } ?? "")
+        \(kind.map { ",\"kind\":\"\($0)\"" } ?? "")
+        \(sourceID.map { ",\"source_transcript_id\":\"\($0)\"" } ?? "")}
         """
     }
 
@@ -394,6 +397,186 @@ struct CompletionSynchronizerTests {
             #expect(h.sync.history.isEmpty)
             #expect(h.sync.deletionError == nil)
         }
+    }
+
+    @Test func processingCreatesSummaryRowWithoutCopyingOrReplacingOriginal() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let sourceID = UUID()
+        let source = transcript(id: sourceID)
+        HTTPStub.shared.configure([(200, "{\"items\":[\(source)]}"), (200, source)])
+        await h.sync.reconcile(automaticallyCopyNewest: false)
+        let record = try #require(h.sync.history.first)
+        let summaryID = UUID()
+        let summary = transcript(
+            id: summaryID, markdown: "## Topics\\n- Planning",
+            kind: "meeting_summary", sourceID: sourceID
+        )
+        HTTPStub.shared.configure([(201, summary)])
+        await h.sync.summarize(record)
+        #expect(h.sync.history.count == 2)
+        #expect(h.sync.history.contains { $0.id == sourceID })
+        #expect(h.sync.history.contains { $0.id == summaryID && $0.isMeetingSummary })
+        #expect(h.sync.processingTranscriptIDs.isEmpty)
+        #expect(h.sync.processingError == nil)
+        #expect(h.clipboard.values.isEmpty)
+        #expect(h.notifications.count == 0)
+        let request = try #require(HTTPStub.shared.recordedRequests.first)
+        #expect(request.url?.path == "/v1/transcripts/\(sourceID)/summarize")
+        h.sync.copy(try #require(h.sync.history.first { $0.id == summaryID }))
+        #expect(h.clipboard.values == ["## Topics\n- Planning"])
+        HTTPStub.shared.configure([])
+        await h.sync.summarize(try #require(h.sync.history.first { $0.id == summaryID }))
+        #expect(HTTPStub.shared.recordedRequests.isEmpty)
+    }
+
+    @Test func processingFailureKeepsOriginalAndAllowsRetry() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let source = transcript()
+        HTTPStub.shared.configure([(200, "{\"items\":[\(source)]}"), (200, source)])
+        await h.sync.reconcile(automaticallyCopyNewest: false)
+        let record = try #require(h.sync.history.first)
+        HTTPStub.shared.configure([(502, "{\"detail\":\"Meeting summary generation failed\"}")])
+        await h.sync.summarize(record)
+        #expect(h.sync.history.count == 1)
+        #expect(h.sync.processingError?.contains("Meeting summary generation failed") == true)
+        #expect(h.sync.processingTranscriptIDs.isEmpty)
+        h.sync.dismissProcessingError()
+        #expect(h.sync.processingError == nil)
+        HTTPStub.shared.configure([(201, transcript(kind: "meeting_summary", sourceID: record.id))])
+        await h.sync.summarize(record)
+        #expect(h.sync.history.count == 2)
+        #expect(h.sync.processingError == nil)
+    }
+
+    @Test func processingDisablesDuplicateRequestsAndSignOutDiscardsLateResponses() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let source = transcript()
+        HTTPStub.shared.configure([(200, "{\"items\":[\(source)]}"), (200, source)])
+        await h.sync.reconcile(automaticallyCopyNewest: false)
+        let record = try #require(h.sync.history.first)
+        await h.credentials.pauseAccess()
+        let processing = Task { await h.sync.summarize(record) }
+        await h.credentials.waitForPausedAccess()
+        #expect(h.sync.processingTranscriptIDs.contains(record.id))
+        await h.sync.summarize(record)
+        HTTPStub.shared.configure([(201, transcript(kind: "meeting_summary", sourceID: record.id))])
+        await h.sync.signOut()
+        await h.credentials.resumeAccess()
+        await processing.value
+        #expect(h.sync.history.isEmpty)
+        #expect(h.sync.processingTranscriptIDs.isEmpty)
+        #expect(h.sync.processingError == nil)
+    }
+
+    @Test func inFlightRefreshDoesNotDiscardNewlyProcessedSummary() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let source = transcript()
+        HTTPStub.shared.configure([(200, "{\"items\":[\(source)]}"), (200, source)])
+        await h.sync.reconcile(automaticallyCopyNewest: false)
+        let record = try #require(h.sync.history.first)
+        await h.credentials.pauseAccess()
+        let refreshing = Task { await h.sync.reconcile(automaticallyCopyNewest: false) }
+        await h.credentials.waitForPausedAccess()
+        let summaryID = UUID()
+        HTTPStub.shared.configure([(201, transcript(
+            id: summaryID, kind: "meeting_summary", sourceID: record.id
+        ))])
+        await h.sync.summarize(record)
+        HTTPStub.shared.configure([(200, "{\"items\":[\(source)]}"), (200, source)])
+        await h.credentials.resumeAccess()
+        await refreshing.value
+        #expect(h.sync.history.count == 2)
+        #expect(h.sync.history.contains { $0.id == summaryID && $0.isMeetingSummary })
+    }
+
+    @Test func reconciliationAndCompletionNeverAutoCopyMeetingSummaries() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let source = transcript(markdown: "Original")
+        let summary = transcript(markdown: "## Topics\\n- Summary", kind: "meeting_summary")
+        HTTPStub.shared.configure([
+            (200, "{\"items\":[\(summary),\(source)]}"), (200, summary), (200, source),
+        ])
+        await h.sync.reconcile()
+        #expect(h.clipboard.values == ["Original"])
+        #expect(h.notifications.count == 1)
+        let newSummary = transcript(markdown: "## Tasks\\n- Follow up", kind: "meeting_summary")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let record = try decoder.decode(Transcript.self, from: Data(newSummary.utf8))
+        HTTPStub.shared.configure([(200, newSummary)])
+        await h.sync.receiveCompletion(id: record.id)
+        #expect(h.sync.history.count == 3)
+        #expect(h.clipboard.values == ["Original"])
+        #expect(h.notifications.count == 1)
+    }
+
+    @Test(arguments: [ColorScheme.light, .dark])
+    func historyMenuKeepsItsSizeWhileDeletingRows(colorScheme: ColorScheme) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        HTTPStub.shared.configure([(200, "{\"items\":[]}")])
+        await h.sync.reconcile(automaticallyCopyNewest: false)
+        let records = try (0..<3).map { try decodedTranscript(markdown: "Transcript \($0)") }
+        for record in records {
+            await h.sync.receiveImmediate(record)
+        }
+        let controller = transcriptionController(h, recorder: TestQuickRecorder())
+        let hostingView = NSHostingView(rootView: HistoryMenuView(
+            synchronizer: h.sync, transcription: controller, shortcutName: "Menu only", openSettings: {}
+        ).environment(\.colorScheme, colorScheme))
+        hostingView.appearance = NSAppearance(named: colorScheme == .light ? .aqua : .darkAqua)
+        let window = NSPanel(
+            contentRect: NSRect(x: 100, y: 100, width: 480, height: 700),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        window.contentView = hostingView
+        window.orderFront(nil)
+        hostingView.layoutSubtreeIfNeeded()
+        window.setContentSize(hostingView.fittingSize)
+        let initialHeight = window.frame.height
+
+        for record in records {
+            HTTPStub.shared.configure([(204, "")])
+            await h.sync.delete(record)
+            try await Task.sleep(for: .milliseconds(50))
+            hostingView.layoutSubtreeIfNeeded()
+            window.setContentSize(hostingView.fittingSize)
+            window.layoutIfNeeded()
+            #expect(abs(window.frame.height - initialHeight) < 1)
+            #expect(abs(window.contentLayoutRect.height - hostingView.fittingSize.height) < 1)
+            #expect(hostingView.frame.width == 480)
+        }
+        #expect(h.sync.history.isEmpty)
+        let bitmap = try #require(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
+        hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
+        let data = try #require(bitmap.representation(using: .png, properties: [:]))
+        Attachment.record(data, named: "empty-history-\(colorScheme == .light ? "light" : "dark").png")
+
+        await h.sync.receiveImmediate(try decodedTranscript(markdown: "New transcript after clearing history"))
+        try await Task.sleep(for: .milliseconds(50))
+        hostingView.layoutSubtreeIfNeeded()
+        window.setContentSize(hostingView.fittingSize)
+        window.layoutIfNeeded()
+        #expect(abs(window.frame.height - initialHeight) < 1)
+        #expect(abs(window.contentLayoutRect.height - hostingView.fittingSize.height) < 1)
+
+        window.contentView = NSView()
+        let reopened = NSHostingView(rootView: HistoryMenuView(
+            synchronizer: h.sync, transcription: controller, shortcutName: "Menu only", openSettings: {}
+        ).environment(\.colorScheme, colorScheme))
+        reopened.appearance = hostingView.appearance
+        window.contentView = reopened
+        reopened.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        window.layoutIfNeeded()
+        #expect(window.frame.height < initialHeight)
+        #expect(abs(window.contentLayoutRect.height - reopened.fittingSize.height) < 1)
+        window.orderOut(nil)
     }
 
     @Test func alreadyDeletedCloudRecordIsRemovedLocally() async throws {

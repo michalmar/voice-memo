@@ -177,6 +177,7 @@ Keep a private worksheet with these values:
 | Foundry OpenAI endpoint | `https://<resource>.openai.azure.com` |
 | Foundry Speech endpoint | `https://<resource>.cognitiveservices.azure.com` |
 | Luna deployment name | Usually `gpt-5.6-luna` |
+| Sol meeting-summary deployment name | Usually `gpt-6-sol` |
 
 Do not commit tenant-specific IDs, Terraform state, access tokens, signing
 certificates, or local Apple configuration.
@@ -278,7 +279,7 @@ account:
   https://<resource>.cognitiveservices.azure.com
   ```
 
-- Azure OpenAI endpoint for Luna:
+- Azure OpenAI endpoint for Luna and Sol:
 
   ```text
   https://<resource>.openai.azure.com
@@ -290,10 +291,12 @@ Record the parent Foundry account's full Azure resource ID. Terraform grants the
 backend's managed identity:
 
 - **Cognitive Services Speech User** for transcription.
-- **Cognitive Services OpenAI User** for Luna refinement.
+- **Cognitive Services OpenAI User** for Luna refinement and Sol meeting summaries.
 
 MAI-Transcribe-2 is a preview model and may not be available in every region.
-Confirm model availability on the actual resource before deploying.
+Confirm model availability on the actual resource before deploying. The Mac
+meeting-summary action additionally requires a `gpt-6-sol` deployment on this
+same resource (or set `summary_deployment` to its deployed name).
 
 ## 6. Deploy the backend manually
 
@@ -338,6 +341,7 @@ foundry_resource_id      = "/subscriptions/<subscription>/resourceGroups/<group>
 speech_endpoint          = "https://<resource>.cognitiveservices.azure.com"
 speech_model             = "MAI-Transcribe-2"
 cleanup_deployment       = "gpt-5.6-luna"
+summary_deployment       = "gpt-6-sol"
 ```
 
 Leave `cleanup_temperature` unset for Luna. The model rejects the zero-temperature
@@ -456,7 +460,7 @@ Expected response:
 {"status":"ready"}
 ```
 
-Check that the deployed API contains Mac refinement support:
+Check that the deployed API contains Mac refinement and meeting-summary support:
 
 ```bash
 curl --fail --silent --show-error "$API_URL/openapi.json" \
@@ -468,11 +472,18 @@ curl --fail --silent --show-error "$API_URL/openapi.json" \
       refined_confirmation: (
         .components.schemas.Transcript.properties
         | has("refined")
+      ),
+      summary_action: (
+        .paths | has("/v1/transcripts/{transcript_id}/summarize")
+      ),
+      summary_kind: (
+        (.components.schemas.Transcript.properties.kind.enum // [])
+        | index("meeting_summary") != null
       )
     }'
 ```
 
-Both values must be `true`. If they are false, an older API revision is receiving
+All four values must be `true`. If they are false, an older API revision is receiving
 traffic.
 
 ### 6.7 Deploy later backend updates manually
@@ -653,9 +664,18 @@ If the app says the backend did not confirm refinement, verify the OpenAPI contr
 from section 6.6. That warning normally means an older backend revision is still
 receiving traffic.
 
+To summarize a meeting transcript, click the wand beside its trash button in the
+Mac history menu. While Sol processes the transcript, the wand becomes a spinner.
+The new row is marked **Meeting summary** and contains concise bullets for topics,
+unanswered questions, and tasks. Click it to copy the full Markdown; it is never
+automatically pasted or copied. The original remains available, and each row can
+be deleted independently. Processing errors appear below the history list and can
+be retried on the original row. This uses the configured `summary_deployment`
+(default `gpt-6-sol`), independently of Luna refinement.
+
 ### 8.5 Identify the installed Mac build
 
-The menu-bar panel footer shows **Version 1.0 (Build 1)** by default. The same
+The menu-bar panel footer shows **Version 1.0 (Build 2)** by default. The same
 values are available separately in **Settings > About VoicePrompt**, and can be
 selected and copied. These describe the installed Mac app, not the Azure backend.
 

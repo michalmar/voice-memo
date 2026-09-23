@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -47,6 +48,8 @@ class TranscriptSummary(BaseModel):
     session_id: UUID
     created_at: datetime
     expires_at: datetime
+    kind: Literal["transcript", "meeting_summary"] = "transcript"
+    source_transcript_id: UUID | None = None
 
 
 class Transcript(TranscriptSummary):

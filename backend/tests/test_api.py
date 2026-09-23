@@ -1,9 +1,14 @@
 from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import httpx
 
 from fastapi.testclient import TestClient
 
 from voiceprompt.app import create_app
 from voiceprompt.config import Settings
+from voiceprompt.models import TranscriptRecord
 from voiceprompt.repository import MemoryRepository
 
 
@@ -36,6 +41,7 @@ def test_health_and_openapi_contract():
     assert "/v1/sessions" in schema["paths"]
     assert "/v1/sessions/{session_id}/chunks/{sequence}" in schema["paths"]
     assert "/v1/transcriptions" in schema["paths"]
+    assert "/v1/transcripts/{transcript_id}/summarize" in schema["paths"]
 
 
 def test_development_auth_is_explicit():
@@ -168,3 +174,97 @@ def test_immediate_transcription_rejects_refinement_instructions_over_limit():
 
     assert response.status_code == 422
     assert response.json()["detail"] == "Refinement instructions exceed 4,000 characters"
+
+
+def test_summary_creates_distinct_owned_row_without_changing_source():
+    repository = MemoryRepository()
+    summary_client = AsyncMock()
+    summary_client.summarize.return_value = (
+        "## Topics\n- Budget review\n\n## Unanswered questions\n- Who owns the launch?\n\n"
+        "## Tasks\n- Share the forecast"
+    )
+    client = TestClient(create_app(
+        repository, Settings(environment="test", allow_development_auth=True),
+        FakeSpeech(), FakeRefinement(), summary_client,
+    ))
+    headers = {"Authorization": "Bearer dev:owner"}
+    source = client.post(
+        "/v1/transcriptions",
+        headers={**headers, "Content-Type": "audio/mp4", "X-Session-ID": str(uuid4()),
+                 "X-Duration-Ms": "1200", "X-Locale": "en-US"},
+        content=b"recording",
+    ).json()
+    response = client.post(f"/v1/transcripts/{source['id']}/summarize", headers=headers)
+    assert response.status_code == 201
+    summary = response.json()
+    summary_client.summarize.assert_awaited_once_with("Fast raw transcript.")
+    assert summary["id"] != source["id"]
+    assert summary["session_id"] == source["session_id"]
+    assert summary["source_transcript_id"] == source["id"]
+    assert summary["kind"] == "meeting_summary"
+    assert summary["markdown"] == summary_client.summarize.return_value
+    assert summary["refined"] is None
+    assert client.get(f"/v1/transcripts/{source['id']}", headers=headers).json() == source
+    assert client.get(f"/v1/transcripts/{summary['id']}", headers=headers).json() == summary
+    items = client.get("/v1/transcripts", headers=headers).json()["items"]
+    assert [item["id"] for item in items] == [summary["id"], source["id"]]
+    assert [item["kind"] for item in items] == ["meeting_summary", "transcript"]
+    assert all("markdown" not in item for item in items)
+    assert client.post(f"/v1/transcripts/{summary['id']}/summarize", headers=headers).status_code == 409
+    assert client.delete(f"/v1/transcripts/{source['id']}", headers=headers).status_code == 204
+    assert client.get(f"/v1/transcripts/{summary['id']}", headers=headers).status_code == 200
+    assert client.get("/v1/transcripts", headers={"Authorization": "Bearer dev:other"}).json()["items"] == []
+
+
+def test_summary_rejects_missing_foreign_expired_and_empty_sources():
+    repository = MemoryRepository()
+    summary_client = AsyncMock()
+    client = TestClient(create_app(
+        repository, Settings(environment="test", allow_development_auth=True),
+        FakeSpeech(), FakeRefinement(), summary_client,
+    ))
+    now = datetime.now(UTC)
+    records = [
+        TranscriptRecord(
+            id=uuid4(), session_id=uuid4(), owner="owner",
+            markdown=text, created_at=now - timedelta(hours=1), expires_at=expires,
+        )
+        for text, expires in [("Meeting", now + timedelta(hours=1)),
+                              ("Meeting", now - timedelta(seconds=1)),
+                              ("  ", now + timedelta(hours=1))]
+    ]
+    for item in records:
+        repository.transcripts[(item.owner, item.id)] = item
+    headers = {"Authorization": "Bearer dev:owner"}
+    assert client.post(f"/v1/transcripts/{uuid4()}/summarize", headers=headers).status_code == 404
+    assert client.post(
+        f"/v1/transcripts/{records[0].id}/summarize",
+        headers={"Authorization": "Bearer dev:other"},
+    ).status_code == 404
+    assert client.post(f"/v1/transcripts/{records[1].id}/summarize", headers=headers).status_code == 404
+    assert client.post(f"/v1/transcripts/{records[2].id}/summarize", headers=headers).status_code == 422
+    assert client.post(f"/v1/transcripts/{records[0].id}/summarize").status_code == 401
+    summary_client.summarize.assert_not_awaited()
+
+
+def test_summary_failure_does_not_create_success_shaped_record():
+    repository = MemoryRepository()
+    now = datetime.now(UTC)
+    source = TranscriptRecord(
+        id=uuid4(), session_id=uuid4(), owner="owner", markdown="Meeting",
+        created_at=now, expires_at=now + timedelta(hours=48),
+    )
+    repository.transcripts[(source.owner, source.id)] = source
+    summary_client = AsyncMock()
+    client = TestClient(create_app(
+        repository, Settings(environment="test", allow_development_auth=True),
+        FakeSpeech(), FakeRefinement(), summary_client,
+    ))
+    headers = {"Authorization": "Bearer dev:owner"}
+    for result in [" ", ValueError("Model output invalid"), httpx.ConnectError("unavailable")]:
+        summary_client.summarize.side_effect = result if isinstance(result, Exception) else None
+        summary_client.summarize.return_value = result if isinstance(result, str) else None
+        response = client.post(f"/v1/transcripts/{source.id}/summarize", headers=headers)
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Meeting summary generation failed"
+        assert list(repository.transcripts.values()) == [source]

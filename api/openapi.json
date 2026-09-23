@@ -414,6 +414,51 @@
         }
       }
     },
+    "/v1/transcripts/{transcript_id}/summarize": {
+      "post": {
+        "summary": "Summarize Transcript",
+        "operationId": "summarize_transcript_v1_transcripts__transcript_id__summarize_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "transcript_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Transcript Id"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transcript"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/events/token": {
       "post": {
         "summary": "Event Token",
@@ -636,6 +681,27 @@
             "format": "date-time",
             "title": "Expires At"
           },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "transcript",
+              "meeting_summary"
+            ],
+            "title": "Kind",
+            "default": "transcript"
+          },
+          "source_transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Transcript Id"
+          },
           "markdown": {
             "type": "string",
             "title": "Markdown"
@@ -699,6 +765,27 @@
             "type": "string",
             "format": "date-time",
             "title": "Expires At"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "transcript",
+              "meeting_summary"
+            ],
+            "title": "Kind",
+            "default": "transcript"
+          },
+          "source_transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Transcript Id"
           }
         },
         "type": "object",

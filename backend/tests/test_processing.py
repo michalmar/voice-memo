@@ -165,6 +165,48 @@ def test_cleanup_temperature_defaults_to_model_default():
     assert Settings(environment="test").cleanup_temperature is None
 
 
+@pytest.mark.asyncio
+async def test_foundry_meeting_summary_uses_sol_and_requested_prompt(monkeypatch):
+    settings = Settings(
+        environment="test", foundry_endpoint="https://example.openai.azure.com/",
+    )
+    credential = AsyncMock(spec=AsyncTokenCredential)
+    credential.get_token.return_value = AccessToken("test-token", 9999999999)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/openai/deployments/gpt-6-sol/chat/completions"
+        assert request.url.params["api-version"] == settings.foundry_api_version
+        assert request.headers["Authorization"].startswith("Bearer ")
+        payload = json.loads(request.content)
+        assert "temperature" not in payload
+        assert payload["messages"][0]["role"] == "system"
+        assert "summarize meeting transcript (not diarized, multiple participans)" in payload["messages"][0]["content"]
+        assert all(section in payload["messages"][0]["content"] for section in
+                   ("Topics", "Unanswered questions", "Tasks"))
+        assert payload["messages"][1] == {"role": "user", "content": "A meeting transcript"}
+        return httpx.Response(200, json={"choices": [
+            {"message": {"content": "  ## Topics\n- A topic\n"}}
+        ]})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr("voiceprompt.processing.httpx.AsyncClient", lambda **kwargs: http_client)
+    assert await FoundryClient(settings, credential).summarize("A meeting transcript") == "## Topics\n- A topic"
+    credential.get_token.assert_awaited_once_with("https://cognitiveservices.azure.com/.default")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, {"choices": []}, {"choices": [{"message": {"content": ""}}]}])
+async def test_foundry_meeting_summary_rejects_invalid_result(monkeypatch, payload):
+    credential = AsyncMock(spec=AsyncTokenCredential)
+    credential.get_token.return_value = AccessToken("test-token", 9999999999)
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json=payload)
+    ))
+    monkeypatch.setattr("voiceprompt.processing.httpx.AsyncClient", lambda **kwargs: http_client)
+    with pytest.raises((ValidationError, ValueError)):
+        await FoundryClient(Settings(environment="test"), credential).summarize("Meeting")
+
+
 @pytest.mark.parametrize("temperature", [-0.1, 2.1, float("nan"), float("inf")])
 def test_cleanup_temperature_rejects_invalid_values(temperature):
     with pytest.raises(ValidationError):

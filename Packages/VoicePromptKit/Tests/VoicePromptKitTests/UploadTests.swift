@@ -45,6 +45,60 @@ struct UploadTests {
         }
     }
 
+    @Test func summarizeTranscriptPostsToAuthenticatedEndpointAndDecodesSummary() async throws {
+        let id = UUID()
+        let summaryID = UUID()
+        HTTPStub.shared.configure([(
+            201,
+            """
+            {"id":"\(summaryID)","session_id":"\(UUID())",
+            "created_at":"2026-09-06T18:30:00Z","expires_at":"2026-09-08T18:30:00Z",
+            "kind":"meeting_summary","source_transcript_id":"\(id)",
+            "markdown":"## Topics\\n- Planning","refined":null}
+            """
+        )])
+        let result = try await client().summarizeTranscript(id: id)
+        #expect(result.id == summaryID)
+        #expect(result.isMeetingSummary)
+        #expect(result.sourceTranscriptID == id)
+        #expect(result.markdown == "## Topics\n- Planning")
+        let request = try #require(HTTPStub.shared.recordedRequests.first)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/transcripts/\(id)/summarize")
+        #expect(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer ") == true)
+        #expect(request.httpBody == nil)
+        #expect(request.timeoutInterval == 210)
+    }
+
+    @Test func summarizeTranscriptSurfacesServerAndNetworkErrors() async throws {
+        HTTPStub.shared.configure([(502, "{\"detail\":\"Meeting summary generation failed\"}")])
+        do {
+            _ = try await client().summarizeTranscript(id: UUID())
+            Issue.record("Expected model failure")
+        } catch APIClient.Error.server(let status, let detail) {
+            #expect(status == 502)
+            #expect(detail == "Meeting summary generation failed")
+        }
+        HTTPStub.shared.configure([(0, "")])
+        await #expect(throws: URLError.self) {
+            try await client().summarizeTranscript(id: UUID())
+        }
+    }
+
+    @Test func legacyTranscriptWithoutKindRemainsARegularTranscript() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let item = try decoder.decode(Transcript.self, from: Data(
+            """
+            {"id":"\(UUID())","session_id":"\(UUID())",
+            "created_at":"2026-09-06T18:30:00Z","expires_at":"2026-09-08T18:30:00Z",
+            "markdown":"Older transcript"}
+            """.utf8
+        ))
+        #expect(!item.isMeetingSummary)
+        #expect(item.sourceTranscriptID == nil)
+    }
+
     @Test func immediateTranscriptionUploadsAudioWithRefinementHeader() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

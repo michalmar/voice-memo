@@ -19,7 +19,7 @@ from .models import (
     TranscriptList,
 )
 from .repository import MemoryRepository, Repository
-from .processing import FoundryClient, RefinementClient, SpeechClient
+from .processing import FoundryClient, RefinementClient, SpeechClient, SummaryClient
 from .runtime import create_event_issuer, create_repository
 from .service import SessionService
 
@@ -29,6 +29,7 @@ def create_app(
     settings: Settings | None = None,
     speech_client: SpeechClient | None = None,
     refinement_client: RefinementClient | None = None,
+    summary_client: SummaryClient | None = None,
 ) -> FastAPI:
     config = settings or get_settings()
     store = repository or create_repository(config)
@@ -38,11 +39,12 @@ def create_app(
     app.state.event_token_issuer = create_event_issuer(config)
     foundry_client = (
         FoundryClient(config, DefaultAzureCredential())
-        if speech_client is None or refinement_client is None
+        if speech_client is None or refinement_client is None or summary_client is None
         else None
     )
     app.state.speech_client = speech_client or foundry_client
     app.state.refinement_client = refinement_client or foundry_client
+    app.state.summary_client = summary_client or foundry_client
 
     def service() -> SessionService:
         return SessionService(app.state.repository, app.state.settings)
@@ -171,6 +173,16 @@ def create_app(
         if not item:
             raise HTTPException(status_code=404, detail="Transcript not found")
         return item
+
+    @app.post("/v1/transcripts/{transcript_id}/summarize", response_model=Transcript, status_code=201)
+    async def summarize_transcript(
+        transcript_id: UUID,
+        principal: Principal = Depends(current_principal),
+        sessions: SessionService = Depends(service),
+    ):
+        return await sessions.summarize_transcript(
+            principal.subject, transcript_id, app.state.summary_client
+        )
 
     @app.delete("/v1/transcripts/{transcript_id}", status_code=204)
     async def delete_transcript(transcript_id: UUID, principal: Principal = Depends(current_principal)):

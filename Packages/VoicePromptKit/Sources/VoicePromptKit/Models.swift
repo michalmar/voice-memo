@@ -54,13 +54,21 @@ public struct TranscriptSummary: Codable, Identifiable, Sendable {
     public let sessionID: UUID
     public let createdAt: Date
     public let expiresAt: Date
+    public let kind: TranscriptKind?
+    public let sourceTranscriptID: UUID?
 
     enum CodingKeys: String, CodingKey {
-        case id
+        case id, kind
         case sessionID = "session_id"
+        case sourceTranscriptID = "source_transcript_id"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
     }
+}
+
+public enum TranscriptKind: String, Codable, Sendable {
+    case transcript
+    case meetingSummary = "meeting_summary"
 }
 
 public struct Transcript: Codable, Identifiable, Sendable {
@@ -70,10 +78,15 @@ public struct Transcript: Codable, Identifiable, Sendable {
     public let expiresAt: Date
     public let markdown: String
     public let refined: Bool?
+    public let kind: TranscriptKind?
+    public let sourceTranscriptID: UUID?
+
+    public var isMeetingSummary: Bool { kind == .meetingSummary }
 
     enum CodingKeys: String, CodingKey {
-        case id, markdown, refined
+        case id, markdown, refined, kind
         case sessionID = "session_id"
+        case sourceTranscriptID = "source_transcript_id"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
     }

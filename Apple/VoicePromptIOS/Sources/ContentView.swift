@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var model: RecordingViewModel
+    @AppStorage("installationTimestamp") private var installationTimestamp = 0.0
     @GestureState private var pressing = false
     @State private var holdingToTalk = false
 
@@ -12,6 +13,11 @@ struct ContentView: View {
             TranscriptHistoryView(library: model.transcriptLibrary, signedIn: model.authenticationState == .signedIn)
                 .id(model.authenticationState == .signedIn)
                 .tabItem { Label("History", systemImage: "clock") }
+        }
+        .task {
+            if installationTimestamp == 0 {
+                installationTimestamp = Date().timeIntervalSince1970
+            }
         }
         .task { await model.prepare() }
         .task(id: model.processingSessionID) { await model.monitorProcessing() }
@@ -44,6 +50,7 @@ struct ContentView: View {
                         model.backendReady ? "Cloud ready" : "Cloud unavailable — recording is saved locally")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                installationInfo
                 VStack(spacing: 8) {
                     Label(model.authenticationState.rawValue,
                           systemImage: model.authenticationState == .signedIn ? "checkmark.circle.fill" : "person.crop.circle")
@@ -113,6 +120,39 @@ struct ContentView: View {
                 CompletedTranscriptView(library: model.transcriptLibrary)
             }
             .padding(24)
+        }
+    }
+
+    private var installationInfo: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let installationDate = installationTimestamp > 0
+                ? Date(timeIntervalSince1970: installationTimestamp)
+                : context.date
+            let elapsedDays = max(
+                0,
+                Calendar.current.dateComponents(
+                    [.day],
+                    from: Calendar.current.startOfDay(for: installationDate),
+                    to: Calendar.current.startOfDay(for: context.date)
+                ).day ?? 0
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                Label(
+                    "Installed \(installationDate.formatted(date: .abbreviated, time: .shortened))",
+                    systemImage: "calendar"
+                )
+                Label(
+                    "\(elapsedDays) \(elapsedDays == 1 ? "day" : "days") on this iPhone",
+                    systemImage: "clock"
+                )
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .combine)
         }
     }
 }

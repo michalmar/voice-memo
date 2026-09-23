@@ -125,6 +125,24 @@ macOS Accessibility permission and is enabled by default. Because the transcript
 is marked as copied, later Web PubSub or reconciliation delivery does not copy it a
 second time.
 
+The history menu starts at its content's intrinsic height and retains its history
+area height while open, even as rows are deleted or the empty state appears. This
+prevents the native menu window from repeatedly shrinking and leaving stale outlines
+behind it. When the menu is reopened or other content changes size, an AppKit
+background view fits the native window to its content and refreshes its shadow;
+the menu stays anchored beneath the menu bar.
+
+The wand action on a transcript row sends its ID to the authenticated
+`POST /v1/transcripts/{id}/summarize` endpoint. The API reads that user's existing
+Markdown transcript, calls the configured `gpt-6-sol` Foundry chat deployment with
+the meeting-summary prompt, and persists the result as a distinct `meeting_summary`
+record in the same private blob, metadata, and expiry stores. The summary carries
+its source transcript ID and gets a fresh 48-hour expiry; the source is not modified
+and can be deleted independently. Legacy rows without a kind remain transcripts.
+Summaries have a separate icon and can be copied on demand, but reconciliation and
+completion events never auto-copy or paste them over a transcription. The Mac
+displays an inline error if processing fails and allows retry.
+
 ## iOS-to-Mac detailed sequence
 
 The iOS path prioritizes durable long recordings and refined output. It transcribes

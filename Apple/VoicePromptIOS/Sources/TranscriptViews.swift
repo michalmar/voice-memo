@@ -27,11 +27,15 @@ struct TranscriptHistoryView: View {
                                 TranscriptContentView(library: library, id: item.id)
                                     .padding()
                             }
-                            .navigationTitle("Transcript")
+                            .navigationTitle(item.kind == .meetingSummary ? "Meeting summary" : "Transcript")
                             .navigationBarTitleDisplayMode(.inline)
                             .task { await library.load(item.id) }
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
+                                if item.kind == .meetingSummary {
+                                    Label("Meeting summary", systemImage: "list.bullet.rectangle")
+                                        .font(.subheadline)
+                                }
                                 Text(item.createdAt.formatted(date: .abbreviated, time: .shortened))
                                 Text("Expires \(item.expiresAt.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption)
@@ -117,7 +121,11 @@ private struct TranscriptContentView: View {
                         Label("Delete", systemImage: "trash")
                     }
                     .disabled(library.deleting.contains(id))
-                    .accessibilityHint("Immediately deletes this transcript from cloud history on all devices")
+                    .accessibilityHint(
+                        transcript.isMeetingSummary
+                            ? "Immediately deletes this meeting summary from cloud history on all devices"
+                            : "Immediately deletes this transcript from cloud history on all devices"
+                    )
                 }
                 if library.deleting.contains(id) {
                     ProgressView("Deleting transcript...")

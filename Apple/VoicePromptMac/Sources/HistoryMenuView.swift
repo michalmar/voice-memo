@@ -6,6 +6,15 @@ struct HistoryMenuView: View {
     let shortcutName: String
     let openSettings: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var reservedHistoryHeight: CGFloat = 0
+
+    private var historyHeight: CGFloat {
+        max(reservedHistoryHeight, Self.historyHeight(for: synchronizer.history.count))
+    }
+
+    private static func historyHeight(for count: Int) -> CGFloat {
+        count == 0 ? 36 : min(CGFloat(count) * 80, 400)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -33,18 +42,22 @@ struct HistoryMenuView: View {
             .padding(.vertical, 4)
             Divider()
             Text("Last 48 Hours").font(.subheadline).foregroundStyle(.secondary)
-            if synchronizer.history.isEmpty {
-                Text(synchronizer.isSignedIn ? "No transcripts yet" : "Sign in to see your transcripts")
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical)
-            } else {
-                ScrollView {
+            ScrollView {
+                if synchronizer.history.isEmpty {
+                    Text(synchronizer.isSignedIn ? "No transcripts yet" : "Sign in to see your transcripts")
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
                     LazyVStack(spacing: 0) {
                         ForEach(synchronizer.history) { transcript in
                             TranscriptMenuItem(
                                 transcript: transcript,
                                 isDeleting: synchronizer.deletingTranscriptIDs.contains(transcript.id),
+                                isProcessing: synchronizer.processingTranscriptIDs.contains(transcript.id),
                                 copy: { synchronizer.copy(transcript) },
+                                process: {
+                                    Task { await synchronizer.summarize(transcript) }
+                                },
                                 delete: {
                                     Task { await synchronizer.delete(transcript) }
                                 }
@@ -53,14 +66,21 @@ struct HistoryMenuView: View {
                         }
                     }
                 }
-                .frame(height: min(CGFloat(synchronizer.history.count) * 80, 400))
             }
+            .frame(height: historyHeight)
             if let error = synchronizer.deletionError {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                     Button("Dismiss") { synchronizer.dismissDeletionError() }
                 }
                 .accessibilityIdentifier("history-delete-error")
+            }
+            if let error = synchronizer.processingError {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                    Button("Dismiss") { synchronizer.dismissProcessingError() }
+                }
+                .accessibilityIdentifier("history-processing-error")
             }
             if let error = synchronizer.pasteError {
                 VStack(alignment: .leading, spacing: 4) {
@@ -96,5 +116,16 @@ struct HistoryMenuView: View {
         }
         .padding(16)
         .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            MenuWindowRedraw()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .onAppear { reservedHistoryHeight = historyHeight }
+        .onChange(of: synchronizer.history.count) {
+            reservedHistoryHeight = historyHeight
+        }
+        .onDisappear { reservedHistoryHeight = 0 }
     }
 }

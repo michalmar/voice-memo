@@ -251,6 +251,7 @@ locals {
     { name = "VOICEPROMPT_SPEECH_MODEL", value = var.speech_model },
     { name = "VOICEPROMPT_SPEECH_API_VERSION", value = var.speech_api_version },
     { name = "VOICEPROMPT_CLEANUP_DEPLOYMENT", value = var.cleanup_deployment },
+    { name = "VOICEPROMPT_SUMMARY_DEPLOYMENT", value = var.summary_deployment },
     { name = "VOICEPROMPT_WEB_PUBSUB_ENDPOINT", value = "https://${azurerm_web_pubsub.main.hostname}" },
     { name = "APPLICATIONINSIGHTS_CONNECTION_STRING", value = azurerm_application_insights.main.connection_string },
     ], var.cleanup_temperature == null ? [] : [

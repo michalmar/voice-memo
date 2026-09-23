@@ -143,6 +143,14 @@ public actor APIClient {
         try await send(path: "v1/transcripts/\(id)")
     }
 
+    public func summarizeTranscript(id: UUID) async throws -> Transcript {
+        try await send(
+            path: "v1/transcripts/\(id)/summarize",
+            method: "POST",
+            timeoutInterval: 210
+        )
+    }
+
     public func deleteTranscript(id: UUID) async throws {
         _ = try await request(path: "v1/transcripts/\(id)", method: "DELETE")
     }

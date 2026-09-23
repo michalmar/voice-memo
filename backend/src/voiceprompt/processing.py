@@ -25,12 +25,28 @@ class RefinementClient(Protocol):
     async def refine(self, transcript: str, custom_instructions: str | None = None) -> str: ...
 
 
+class SummaryClient(Protocol):
+    async def summarize(self, transcript: str) -> str: ...
+
+
 class CombinedPhrase(BaseModel):
     text: str
 
 
 class SpeechTranscription(BaseModel):
     combined_phrases: list[CombinedPhrase] = Field(alias="combinedPhrases")
+
+
+class ChatMessage(BaseModel):
+    content: str
+
+
+class ChatChoice(BaseModel):
+    message: ChatMessage
+
+
+class ChatCompletion(BaseModel):
+    choices: list[ChatChoice] = Field(min_length=1)
 
 
 class FoundryClient:
@@ -105,6 +121,34 @@ class FoundryClient:
             )
             response.raise_for_status()
             return response.json()["choices"][0]["message"]["content"].strip()
+
+    async def summarize(self, transcript: str) -> str:
+        system = (
+            "summarize meeting transcript (not diarized, multiple participans) - just into a short "
+            "bullet points what was the topics/logical parts and if there were some questions that "
+            "left unanswered and tasks as output.\n\n"
+            "Return only concise Markdown with bullet points grouped under Topics, Unanswered questions, "
+            "and Tasks. Omit empty groups. Do not invent questions, tasks, or speakers."
+        )
+        url = (
+            f"{self.settings.foundry_endpoint.rstrip('/')}/openai/deployments/"
+            f"{self.settings.summary_deployment}/chat/completions"
+        )
+        async with httpx.AsyncClient(timeout=180) as client:
+            response = await client.post(
+                url,
+                params={"api-version": self.settings.foundry_api_version},
+                headers={**await self._headers(), "Content-Type": "application/json"},
+                json={"messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": transcript},
+                ]},
+            )
+            response.raise_for_status()
+            summary = ChatCompletion.model_validate(response.json()).choices[0].message.content.strip()
+            if not summary:
+                raise ValueError("Foundry returned an empty meeting summary")
+            return summary
 
 
 class Processor:

@@ -4,7 +4,9 @@ from typing import Protocol
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from .config import Settings
 from .models import (
@@ -28,6 +30,10 @@ class SpeechTranscriber(Protocol):
 
 class TranscriptRefiner(Protocol):
     async def refine(self, transcript: str, custom_instructions: str | None = None) -> str: ...
+
+
+class MeetingSummarizer(Protocol):
+    async def summarize(self, transcript: str) -> str: ...
 
 
 class SessionService:
@@ -131,6 +137,42 @@ class SessionService:
         )
         await self.repository.save_transcript(transcript)
         return transcript
+
+    async def summarize_transcript(
+        self, owner: str, transcript_id: UUID, summarizer: MeetingSummarizer
+    ) -> TranscriptRecord:
+        source = await self.repository.get_transcript(owner, transcript_id)
+        if source is None or source.expires_at <= datetime.now(UTC):
+            raise HTTPException(status_code=404, detail="Transcript not found")
+        if source.kind != "transcript":
+            raise HTTPException(status_code=409, detail="Only transcripts can be summarized")
+        if not source.markdown.strip():
+            raise HTTPException(status_code=422, detail="Cannot summarize an empty transcript")
+        try:
+            markdown = (await summarizer.summarize(source.markdown)).strip()
+            if not markdown:
+                raise ValueError("Summarizer returned an empty result")
+        except (httpx.HTTPError, ValueError, ValidationError) as exc:
+            logger.exception("Meeting summary generation failed for transcript %s", transcript_id)
+            raise HTTPException(status_code=502, detail="Meeting summary generation failed") from exc
+        now = datetime.now(UTC)
+        summary = TranscriptRecord(
+            id=uuid4(),
+            session_id=source.session_id,
+            owner=owner,
+            markdown=markdown,
+            refined=None,
+            kind="meeting_summary",
+            source_transcript_id=source.id,
+            created_at=now,
+            expires_at=now + timedelta(hours=self.settings.transcript_ttl_hours),
+        )
+        try:
+            await self.repository.save_transcript(summary)
+        except Exception:
+            logger.exception("Meeting summary persistence failed for transcript %s", transcript_id)
+            raise
+        return summary
 
     async def transcribe_immediately(
         self,

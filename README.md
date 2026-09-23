@@ -92,6 +92,13 @@ The successful response triggers clipboard delivery and, by default, inserts the
 text at the cursor in the app that was active when recording started. Direct paste
 can be disabled in Mac settings. Web PubSub is not required for this immediate path.
 
+In the Mac history menu, the wand button beside a transcript's trash button calls
+`POST /v1/transcripts/{id}/summarize`. The existing `gpt-6-sol` Foundry deployment
+produces short Markdown bullets for meeting topics, unanswered questions, and tasks.
+The response is saved as a separate, 48-hour cloud history row with a meeting-summary
+icon; the original transcript remains unchanged. Click the new row to copy its full
+summary. Unlike a new transcription, it is not automatically copied or pasted.
+
 ### iOS recording to Mac delivery
 
 ```mermaid
