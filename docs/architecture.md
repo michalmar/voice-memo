@@ -10,23 +10,46 @@ The queue deletes a local file only after the API acknowledges its idempotent PU
 
 The macOS quick-transcription path is intentionally latency-first. The configurable
 global shortcut (`Shift-Command-Space` by default) or the menu-bar action opens a
-compact HUD and records one local M4A file. Stop sends that recording to the
-synchronous `POST /v1/transcriptions` endpoint, which calls MAI-Transcribe-2 and
-stores the verbatim result directly when refinement is disabled. While listening,
-the HUD starts minimized with only audio-reactive bars and Stop. Clicking the bars
-expands it to expose the MM:SS recording timer, Cancel, Refine, and a minimize control.
+compact HUD and records one local M4A file. When live dictation is available, the
+same audio also streams to MAI-Transcribe-2-Streaming and Stop saves the confirmed
+text without an upload; see [Live dictation](#live-dictation). Otherwise, Stop
+sends that recording to the synchronous `POST /v1/transcriptions` endpoint, which
+calls MAI-Transcribe-2 and stores the verbatim result directly when refinement is
+disabled. While listening, the HUD starts minimized with audio-reactive bars, the
+Refine switch, and Stop; during live dictation it widens to show the latest words on
+one line. Clicking the bars expands it to expose the MM:SS recording timer, Cancel, a
+minimize control, and the full live transcript when one is available. Compact
+icon-labeled switches for Luna refinement and Meeting helper stay visible in both
+layouts.
 The timer uses the recorder's audio duration, not the view's lifetime or a wall clock,
 so opening the microphone and resizing the HUD do not affect the elapsed time.
-The expanded HUD's Refine switch is enabled by default and adds `X-Refine: true`, which runs the same
+The HUD's Refine switch is enabled by default and adds `X-Refine: true` (or
+`"refine": true` for a live transcript), which runs the same
 Luna cleanup used by the iOS pipeline before the transcript is stored. The
 microphone is released before the request begins, so another recording can start
-while earlier requests remain in flight.
+while earlier requests remain in flight. Hovering over the switch states whether
+Luna will refine the transcript at Stop. The menu-bar app is usually inactive while
+the non-activating HUD is visible, so the panel sets
+`allowsToolTipsWhenApplicationIsInactive`; otherwise AppKit suppresses its hover text.
+
+Meeting helper is off by default and requires confirmed live-transcription text.
+The Mac chunker submits newly confirmed text after a sentence boundary with a
+five-second minimum cadence, after about 15 seconds without punctuation, or when the
+recording stops. Up to 320 preceding characters are sent separately as overlap
+context. `POST /v1/meeting/analyze` invokes the existing Luna deployment with a
+strict JSON prompt that extracts only decisions, action items, and open questions
+introduced in the new span. Requests run in independent tasks, so model latency or
+failure cannot backpressure PCM streaming. Exact duplicate insights are removed on
+the Mac; the expanded HUD groups rows by type in a bounded scroll view, and the
+minimized HUD shows an unread count. The endpoint is authenticated but stateless:
+it does not write chunks or insights to transcript storage.
 
 Mac users can also save up to 4,000 characters of optional refinement instructions
 in Settings. Non-empty instructions are sent beside the audio as multipart form
-data and appended to the built-in Luna system prompt at lower priority than its
-accuracy and preservation requirements. Empty instructions retain the raw-audio
-request format and use the built-in prompt unchanged.
+data, or in the JSON body of a live transcript, and appended to the built-in Luna
+system prompt at lower priority than its accuracy and preservation requirements.
+Empty instructions retain the raw-audio request format and use the built-in prompt
+unchanged.
 
 Completion uses Azure Web PubSub serverless delivery. The API issues ten-minute,
 user-scoped WebSocket URLs; the worker sends only the transcript identifier to the
@@ -38,7 +61,8 @@ the newest unseen completion.
 
 The direct Mac path optimizes time-to-clipboard. Audio is not written to Azure Blob
 Storage and no queue message is created. Luna refinement is optional and enabled
-by default.
+by default. This sequence shows the upload path, which is used when live dictation
+is off, unavailable, or cannot deliver a complete transcript.
 
 ```mermaid
 sequenceDiagram
@@ -142,6 +166,109 @@ and can be deleted independently. Legacy rows without a kind remain transcripts.
 Summaries have a separate icon and can be copied on demand, but reconciliation and
 completion events never auto-copy or paste them over a transcription. The Mac
 displays an inline error if processing fails and allows retry.
+
+## Live dictation
+
+Live dictation shows words while the user speaks and removes the audio upload from
+the Stop path. It is on by default; users can turn it off in Mac Settings, and
+operators can turn it off for every client with `dictation_stream_enabled = false`.
+MAI-Transcribe-2-Streaming is in public preview without an SLA, so the upload path
+remains complete and every recording keeps its local M4A until its transcript is saved.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Mac as Mac app
+    participant API as Container Apps API<br/>WebSocket relay
+    participant MAI as Foundry<br/>MAI-Transcribe-2-Streaming
+    participant Luna as Foundry Chat<br/>Luna
+
+    User->>Mac: Start recording
+    Mac->>API: WS /v1/dictation/stream<br/>Entra bearer token, start_byte=0
+    API->>MAI: Configure transcription session<br/>with managed identity
+    API-->>Mac: ready
+    loop While speaking
+        Mac->>API: PCM16 frames, commit at pauses
+        API->>MAI: Append and commit audio
+        MAI-->>API: Provisional and completed text
+        API-->>Mac: delta, intermediate, confirmed with byte_end
+        Mac-->>User: Live words in the HUD
+    end
+    opt Connection ends
+        Mac->>API: Reconnect with start_byte set to the last confirmed byte
+        Mac->>API: Replay unconfirmed audio
+    end
+    User->>Mac: Stop
+    Mac->>API: finish
+    API-->>Mac: Remaining confirmed text, then done
+    alt Complete, non-empty live transcript
+        Mac->>API: POST /v1/dictation/transcripts<br/>text only
+        opt Refine with Luna is enabled
+            API->>Luna: Polish the streamed text
+            Luna-->>API: Copy-ready Markdown
+        end
+        API-->>Mac: 201 Created + saved transcript
+    else Live transcript unavailable or incomplete
+        Mac->>API: POST /v1/transcriptions<br/>M4A upload
+    end
+```
+
+The Mac records with `AVAudioEngine`. Each buffer is written to the local M4A and
+converted to 16 kHz mono PCM16 for `DictationStreamSession` in VoicePromptKit. The
+session authenticates the WebSocket upgrade with the user's Entra bearer token. The
+API relays audio to `wss://<resource>.services.ai.azure.com/mai/v1/realtime?intent=transcription`
+with its managed identity, so Foundry credentials never reach the Mac. The relay
+neither stores nor logs audio or transcript text; its logs contain only sanitized
+error codes and HTTP statuses.
+
+The relay protocol, version 1, uses `/v1/dictation/stream?language=auto&start_byte=0`:
+
+| Direction | Message | Meaning |
+|-----------|---------|---------|
+| API to Mac | `ready` with `start_byte` and `protocol` | The upstream session is configured; audio may flow. |
+| API to Mac | `error` with `code`, then close | `unauthorized` (4401), `invalid_request` (4400), `too_many_requests` (4429), `unavailable` (4503), or `stream_failed` (1011). |
+| Mac to API | Binary frame | Up to 16 KiB of 16 kHz mono PCM16 little-endian audio. |
+| Mac to API | `{"type": "commit"}` | Ends a segment. The API pads segments shorter than 100 ms with silence. |
+| Mac to API | `{"type": "finish"}` | Commits the remainder and requests `done`. |
+| API to Mac | `delta`, `intermediate` | Provisional text that MAI may still revise. |
+| API to Mac | `confirmed` with `item_id`, `byte_end`, and `text` | Final text for a segment, in commit order. |
+| API to Mac | `done` with `byte_end`, then close 1000 | All committed audio is confirmed. |
+
+The Mac commits after 400 ms of quiet once a segment holds at least 2 seconds of
+audio, and after 30 seconds regardless. Byte positions are absolute offsets into the
+recording's PCM, so each confirmed segment states exactly which audio it covers.
+
+Connections can end during long recordings. Networks change, Container Apps ingress
+documents a 240-second request timeout, and MAI sessions last at most an hour, so
+the API ends each connection after 55 minutes and the Mac reconnects proactively
+after 50. After a transient failure, the Mac waits 2 seconds, reconnects with
+`start_byte` set to the last confirmed byte, and replays the unconfirmed audio it
+still holds. Confirmed words are kept; provisional words are rebuilt.
+
+`unauthorized`, `forbidden`, `unavailable`, and `invalid_request` are permanent. The
+Mac stops streaming, the HUD returns to its recording-only layout, and Stop uploads
+the recording without waiting. The API reports `unavailable` when live dictation is
+disabled, and when MAI refuses session setup with an HTTP 4xx handshake status other
+than 408 or 429 or with an error event. A missing role or deployment therefore does
+not delay every Stop. Backends without live dictation reject the WebSocket upgrade
+with HTTP 403, which the Mac reports as `forbidden`. `too_many_requests`,
+`stream_failed`, and network failures are retried.
+
+At Stop, the Mac closes the microphone, sends `finish`, and waits until every
+captured byte is confirmed. It falls back to the upload after 10 seconds without
+progress or 90 seconds in total. A complete, non-empty transcript is posted as JSON
+to `POST /v1/dictation/transcripts` with the session ID, text, locale, and refinement
+choice. The API saves it through the same path as an uploaded recording, including
+the checkpoint of the raw text before optional Luna refinement, and returns the
+saved transcript. If that request fails, the app shows the error and keeps the M4A
+on disk, as it does when an upload fails.
+
+Each API replica relays at most four concurrent streams
+(`VOICEPROMPT_DICTATION_STREAM_MAX_SESSIONS`); additional connections receive
+`too_many_requests` and retry. With the API's two-replica maximum, eight recordings
+can stream at once. Keeping one replica warm with `api_min_replicas = 1` prevents a
+cold start from delaying the first live words.
 
 ## iOS-to-Mac detailed sequence
 
@@ -293,11 +420,17 @@ Azure workloads use a user-assigned Managed Identity. Storage shared-key access 
 public networking are disabled. Blob, Queue, and Table use private endpoints and
 linked private DNS zones inside the Container Apps VNet. Web PubSub remains public
 only as the selected authenticated client-notification endpoint and has local auth
-disabled. RBAC grants only Storage Blob/Queue/Table Data Contributor, Web PubSub
-Service Owner, and Cognitive Services User.
+disabled. RBAC grants only AcrPull on the registry, Storage Blob/Queue/Table Data
+Contributor, Web PubSub Service Owner, Cognitive Services Speech User, and Cognitive
+Services OpenAI User. Live dictation also needs the broader Cognitive Services User
+role, because MAI realtime transcription requires a data action that the Speech and
+OpenAI roles lack. That role can also list account keys, so Terraform grants it only
+when `grant_cognitive_services_user` is enabled.
 
 Microsoft Foundry deployments are external inputs so Terraform cannot accidentally
 create a model deployment. The speech deployment must be selected after evaluating
 available speech-capable models against the Czech fixture. Cleanup defaults to the
 existing `gpt-5.6-luna` deployment and should be changed to Terra only if the
-quality gate fails.
+quality gate fails. Live dictation uses a separate MAI-Transcribe-2-Streaming
+deployment on the same Foundry resource unless `dictation_stream_endpoint` names
+another one.

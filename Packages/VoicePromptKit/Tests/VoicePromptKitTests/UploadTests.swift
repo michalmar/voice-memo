@@ -85,6 +85,40 @@ struct UploadTests {
         }
     }
 
+    @Test func analyzeMeetingPostsOverlappingChunkAndDecodesTypedItems() async throws {
+        HTTPStub.shared.configure([(
+            200,
+            """
+            {"items":[
+              {"kind":"decision","text":"Ship Friday."},
+              {"kind":"action_item","text":"Prepare release notes."},
+              {"kind":"open_question","text":"Who monitors rollout?"}
+            ]}
+            """
+        )])
+
+        let result = try await client().analyzeMeeting(
+            context: "Earlier launch discussion.",
+            text: "We decided to ship Friday."
+        )
+
+        #expect(result.items.map(\.kind) == [.decision, .actionItem, .openQuestion])
+        #expect(result.items.map(\.text) == [
+            "Ship Friday.", "Prepare release notes.", "Who monitors rollout?"
+        ])
+        let request = try #require(HTTPStub.shared.recordedRequests.first)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/meeting/analyze")
+        #expect(request.timeoutInterval == 60)
+        let body = try #require(
+            JSONSerialization.jsonObject(with: HTTPStub.shared.recordedRequestBodies[0]) as? [String: String]
+        )
+        #expect(body == [
+            "context": "Earlier launch discussion.",
+            "text": "We decided to ship Friday.",
+        ])
+    }
+
     @Test func legacyTranscriptWithoutKindRemainsARegularTranscript() throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

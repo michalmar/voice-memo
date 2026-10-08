@@ -120,6 +120,44 @@ public actor APIClient {
         )
     }
 
+    /// Saves text already transcribed by the live dictation stream, optionally refining it first.
+    public func createDictationTranscript(
+        sessionID: UUID,
+        text: String,
+        locale: String = "cs-CZ",
+        refine: Bool = false,
+        customRefinementInstructions: String = ""
+    ) async throws -> Transcript {
+        guard !refine || customRefinementInstructions.unicodeScalars.count <= 4_000 else {
+            throw Error.refinementInstructionsTooLong
+        }
+        let instructions = refine
+            ? customRefinementInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        let body = DictationTranscriptRequest(
+            sessionID: sessionID,
+            text: text,
+            locale: locale,
+            refine: refine,
+            refinementInstructions: instructions.isEmpty ? nil : instructions
+        )
+        return try await send(
+            path: "v1/dictation/transcripts",
+            method: "POST",
+            body: encoder.encode(body),
+            timeoutInterval: refine ? 360 : 60
+        )
+    }
+
+    public func analyzeMeeting(context: String, text: String) async throws -> MeetingAnalysis {
+        try await send(
+            path: "v1/meeting/analyze",
+            method: "POST",
+            body: encoder.encode(MeetingAnalysisRequest(context: context, text: text)),
+            timeoutInterval: 60
+        )
+    }
+
     private func multipartBody(audio: Data, instructions: String, boundary: String) -> Data {
         var body = Data()
         body.append(Data("--\(boundary)\r\n".utf8))

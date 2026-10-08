@@ -90,6 +90,41 @@ variable "speech_api_version" {
   description = "Speech fast transcription REST API version."
 }
 
+variable "dictation_stream_enabled" {
+  type        = bool
+  default     = true
+  description = "Relay live Mac dictation to MAI-Transcribe-2-Streaming; when false, clients upload the recording instead."
+}
+
+variable "dictation_stream_deployment" {
+  type        = string
+  default     = "MAI-Transcribe-2-Streaming"
+  description = "Existing Foundry deployment of MAI-Transcribe-2-Streaming used for live dictation."
+}
+
+variable "dictation_stream_endpoint" {
+  type        = string
+  default     = ""
+  description = "Optional root of the Foundry resource hosting the streaming deployment; empty uses speech_endpoint."
+}
+
+variable "grant_cognitive_services_user" {
+  type        = bool
+  default     = false
+  description = "Grant Cognitive Services User on foundry_resource_id. Live dictation requires it because MAI realtime needs a data action that Speech User lacks. This role can also list account keys."
+}
+
+variable "api_min_replicas" {
+  type        = number
+  default     = 0
+  description = "Minimum API replicas; 1 avoids cold starts delaying live dictation."
+
+  validation {
+    condition     = var.api_min_replicas >= 0 && var.api_min_replicas <= 2 && floor(var.api_min_replicas) == var.api_min_replicas
+    error_message = "api_min_replicas must be a whole number from 0 to 2."
+  }
+}
+
 variable "cleanup_deployment" {
   type        = string
   default     = "gpt-5.6-luna"

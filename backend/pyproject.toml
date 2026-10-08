@@ -23,6 +23,7 @@ dependencies = [
   "PyJWT[crypto]==2.13.0",
   "cryptography==50.0.0",
   "uvicorn[standard]==0.35.0",
+  "websockets==17.1",
 ]
 
 [project.optional-dependencies]

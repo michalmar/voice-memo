@@ -80,10 +80,12 @@ You need:
 
 You do not need to register, build, or install the iOS app.
 
-Mac quick transcription sends one recording directly to the API. It uses
-MAI-Transcribe-2 and, when the **Refine** HUD switch is enabled, GPT-5.6 Luna.
-The current Terraform configuration still provisions the complete backend stack,
-including the worker used by iOS recordings.
+Mac quick transcription streams live words through the API from
+MAI-Transcribe-2-Streaming and saves the streamed text when you stop. If live
+dictation is unavailable, it sends the recording directly to the API for
+MAI-Transcribe-2. When the **Refine** HUD switch is enabled, either path uses
+GPT-5.6 Luna. The current Terraform configuration still provisions the complete
+backend stack, including the worker used by iOS recordings.
 
 ### iOS only
 
@@ -124,6 +126,8 @@ Have these ready before starting:
 - An existing Microsoft Foundry/Cognitive Services account with:
   - MAI-Transcribe-2 available for Speech transcription.
   - A GPT-5.6 Luna deployment, named `gpt-5.6-luna` by default.
+  - Optional, for live Mac dictation: a MAI-Transcribe-2-Streaming deployment,
+    named `MAI-Transcribe-2-Streaming` by default.
 - A supported Azure region for the selected models and infrastructure.
 
 The Terraform configuration references the Foundry account. It does not create
@@ -178,6 +182,7 @@ Keep a private worksheet with these values:
 | Foundry Speech endpoint | `https://<resource>.cognitiveservices.azure.com` |
 | Luna deployment name | Usually `gpt-5.6-luna` |
 | Sol meeting-summary deployment name | Usually `gpt-6-sol` |
+| Live dictation deployment name (optional) | Usually `MAI-Transcribe-2-Streaming` |
 
 Do not commit tenant-specific IDs, Terraform state, access tokens, signing
 certificates, or local Apple configuration.
@@ -270,7 +275,7 @@ directory administrator roles.
 
 ## 5. Prepare Microsoft Foundry
 
-VoicePrompt uses two model surfaces on the same Foundry/Cognitive Services
+VoicePrompt uses three model surfaces on the same Foundry/Cognitive Services
 account:
 
 - Speech endpoint for MAI-Transcribe-2:
@@ -285,18 +290,49 @@ account:
   https://<resource>.openai.azure.com
   ```
 
+- Realtime endpoint for MAI-Transcribe-2-Streaming, used by live Mac dictation.
+  The backend derives it from the Speech endpoint, so you do not configure it:
+
+  ```text
+  wss://<resource>.services.ai.azure.com/mai/v1/realtime?intent=transcription
+  ```
+
 Do not use a Foundry project URL ending in `/api/projects/<project>`.
 
 Record the parent Foundry account's full Azure resource ID. Terraform grants the
 backend's managed identity:
 
-- **Cognitive Services Speech User** for transcription.
+- **Cognitive Services Speech User** for MAI-Transcribe-2 transcription.
 - **Cognitive Services OpenAI User** for Luna refinement and Sol meeting summaries.
+- **Cognitive Services User** for live Mac dictation, only when
+  `grant_cognitive_services_user = true`.
 
 MAI-Transcribe-2 is a preview model and may not be available in every region.
 Confirm model availability on the actual resource before deploying. The Mac
 meeting-summary action additionally requires a `gpt-6-sol` deployment on this
 same resource (or set `summary_deployment` to its deployed name).
+
+Live Mac dictation requires a MAI-Transcribe-2-Streaming deployment on this same
+resource, named `MAI-Transcribe-2-Streaming` unless you set
+`dictation_stream_deployment`. The model is in public preview without an SLA and
+is available only in some regions, so confirm it can be deployed on the actual
+resource. If you do not deploy it, set `dictation_stream_enabled = false`;
+otherwise each recording first tries to stream and then uploads. If the deployment
+is on a different resource, set `dictation_stream_endpoint` to that resource's
+`https://<resource>.cognitiveservices.azure.com` root and assign the workload
+identity Cognitive Services User on that resource yourself.
+
+Live dictation also requires `grant_cognitive_services_user = true`. MAI realtime
+transcription requires the data action
+`Microsoft.CognitiveServices/accounts/MAI/realtime/action`, which neither Speech
+User nor OpenAI User includes. Without it, the API logs
+`refused by the provider: InvalidStatus(status=401)` and every recording uploads
+instead (see
+[Live words do not appear](#live-words-do-not-appear-or-stop-waits-before-transcribing)).
+The setting adds **Cognitive Services User**, which covers every data action on the
+account and can also list its keys. If you do not want to grant it, set
+`dictation_stream_enabled = false` or assign the workload identity another role
+that includes that data action.
 
 ## 6. Deploy the backend manually
 
@@ -342,7 +378,21 @@ speech_endpoint          = "https://<resource>.cognitiveservices.azure.com"
 speech_model             = "MAI-Transcribe-2"
 cleanup_deployment       = "gpt-5.6-luna"
 summary_deployment       = "gpt-6-sol"
+
+# Optional: live Mac dictation (section 5).
+dictation_stream_deployment   = "MAI-Transcribe-2-Streaming"
+api_min_replicas              = 1
+grant_cognitive_services_user = true
 ```
+
+Live dictation is enabled by default. Set `dictation_stream_enabled = false` if
+you have not deployed MAI-Transcribe-2-Streaming, and set
+`dictation_stream_endpoint` only when the deployment is on another resource.
+`grant_cognitive_services_user = true` grants the role that live dictation needs
+(section 5); omit it only if you disable live dictation or grant such a role
+yourself. `api_min_replicas = 1` keeps one API replica running so that a cold
+start does not delay the first live words; it adds a continuous compute charge.
+Omit it to let the API scale to zero.
 
 Leave `cleanup_temperature` unset for Luna. The model rejects the zero-temperature
 override used by some older deployments.
@@ -460,7 +510,8 @@ Expected response:
 {"status":"ready"}
 ```
 
-Check that the deployed API contains Mac refinement and meeting-summary support:
+Check that the deployed API contains Mac refinement, meeting-summary, and live
+dictation support:
 
 ```bash
 curl --fail --silent --show-error "$API_URL/openapi.json" \
@@ -479,12 +530,16 @@ curl --fail --silent --show-error "$API_URL/openapi.json" \
       summary_kind: (
         (.components.schemas.Transcript.properties.kind.enum // [])
         | index("meeting_summary") != null
+      ),
+      live_dictation: (
+        .paths | has("/v1/dictation/transcripts")
       )
     }'
 ```
 
-All four values must be `true`. If they are false, an older API revision is receiving
-traffic.
+All five values must be `true`. If they are false, an older API revision is receiving
+traffic. OpenAPI does not list the `/v1/dictation/stream` WebSocket, so
+`live_dictation` checks the endpoint that is released with it.
 
 ### 6.7 Deploy later backend updates manually
 
@@ -543,6 +598,11 @@ az containerapp job update \
 
 Wait for the new Container Apps revision to become ready, then repeat the
 readiness and OpenAPI checks from the previous section.
+
+`terraform apply` keeps the deployed image, so use it alone for configuration
+changes such as the live dictation settings or `api_min_replicas`. Update the
+backend before installing a newer Mac build. A Mac build with live dictation still
+works against an older backend, but it uploads every recording.
 
 ## 7. Configure the Apple apps
 
@@ -650,9 +710,18 @@ the macOS permission authorizes it.
 
 1. Press the configured shortcut, Shift-Command-Space by default, or select
    **Start Quick Transcription** from the menu.
-2. Confirm the compact **Refine** switch is in the desired state.
+2. Confirm the **Refine** switch, shown in both the minimized and expanded HUD, is
+   in the desired state. Hover over it to see whether Luna refinement is on.
 3. Speak.
 4. Select **Stop** to transcribe, or **Cancel** to discard the local recording.
+
+With live dictation, words appear while you speak. The minimized HUD widens to
+show the latest words on one line, starting with **Listening…**, and the expanded
+HUD shows the whole transcript. **Stop** saves the streamed text without uploading
+the recording. If the HUD returns to its compact layout while you are still
+recording, live dictation is unavailable; keep speaking, and **Stop** uploads the
+recording as usual. To always upload, turn off **Show live transcription while
+recording** in Settings.
 
 When refinement is enabled:
 
@@ -781,7 +850,10 @@ Run the API locally:
 
 The in-memory development configuration is useful for API development, but real
 Speech and Luna calls still require correctly configured Azure endpoints and
-credentials.
+credentials. Live dictation also requires a MAI-Transcribe-2-Streaming deployment
+on the Speech endpoint's resource. Without a Speech endpoint, or with
+`VOICEPROMPT_DICTATION_STREAM_ENABLED=false`, the stream reports `unavailable` and
+clients upload recordings instead.
 
 ## 12. Troubleshooting
 
@@ -896,6 +968,38 @@ restore recordings already discarded by older app/backend versions.
 - Confirm **Cognitive Services Speech User** is assigned to the workload identity.
 - Confirm the backend image contains FFmpeg.
 
+### Live words do not appear or Stop waits before transcribing
+
+Live dictation falls back to uploading the recording, so these problems delay a
+transcript but do not lose it.
+
+- Confirm **Show live transcription while recording** is on in Mac Settings.
+- Confirm `live_dictation` is `true` in the OpenAPI check from section 6.6. Older
+  API revisions reject the stream, so the Mac uploads every recording.
+- Confirm `dictation_stream_enabled` is `true` and MAI-Transcribe-2-Streaming is
+  deployed under the name in `dictation_stream_deployment`.
+- Search the API logs ([Inspect Container Apps](#inspect-container-apps)) for
+  `Dictation stream`:
+  - `Dictation streaming disabled` at startup: the Speech endpoint or
+    `dictation_stream_endpoint` is not an HTTPS resource root.
+  - `refused by the provider: InvalidStatus(status=401)` or `status=403`: the
+    workload identity lacks the MAI realtime data action. Set
+    `grant_cognitive_services_user = true`, apply Terraform, and allow a few
+    minutes for the role assignment to take effect.
+  - `refused by the provider: InvalidStatus(status=404)` or `UpstreamError(...)`:
+    check the deployment name and the resource that hosts it.
+  - `Dictation stream failed`: a network or service failure. The Mac retries
+    every 2 seconds.
+- If the HUD returns to its compact layout during a recording, the API reported
+  live dictation as unavailable or refused. **Stop** uploads at once.
+- If **Stop** pauses for 10 seconds or longer before transcribing, the stream
+  stopped confirming audio, so the Mac uploaded the recording instead.
+- Each API replica streams at most four recordings at once. Further recordings
+  keep retrying without a log entry and, if they never connect, upload after that
+  10-second pause at **Stop**.
+- A cold start can delay the first live words. Set `api_min_replicas = 1` to keep
+  one replica running.
+
 ### Inspect Container Apps
 
 ```bash
@@ -921,6 +1025,9 @@ az containerapp logs show \
 - iOS audio segments are stored temporarily in the private Blob container.
 - Mac quick-transcription audio is sent directly to the API and is not placed in
   Blob Storage.
+- Mac live-dictation audio passes through the API's authenticated WebSocket relay
+  to Foundry. The API neither stores nor logs that audio or the live text; only the
+  final transcript is saved.
 - Completed transcript content is stored in the private `transcripts` Blob
   container; the `transcripts` table holds metadata and blob references. Legacy
   table-only transcripts remain readable until deleted or expired.
@@ -938,6 +1045,6 @@ az containerapp logs show \
 - Terraform state and plan files can contain sensitive values. Store and back
   them up securely.
 
-The backend image includes FFmpeg and uses managed identity for Speech, Luna,
-Storage, Queue, Table, Web PubSub, and registry access. Do not add service keys or
-client secrets to the repository.
+The backend image includes FFmpeg and uses managed identity for Speech, live
+dictation, Luna, Storage, Queue, Table, Web PubSub, and registry access. Do not add
+service keys or client secrets to the repository.

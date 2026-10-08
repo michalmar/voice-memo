@@ -87,6 +87,7 @@ private actor TestEvents: CompletionEventStreaming {
 
 private actor TestQuickRecorder: QuickRecording {
     private var callbacks: [@MainActor @Sendable (QuickRecordingEngine.MeterReading) -> Void] = []
+    private var audioCallbacks: [@Sendable (Data) -> Void] = []
     private let failsToStart: Bool
     private let failsToStop: Bool
     private let cancellationError: (any Error)?
@@ -100,14 +101,27 @@ private actor TestQuickRecorder: QuickRecording {
     }
 
     func start(
-        meterChanged: @escaping @MainActor @Sendable (QuickRecordingEngine.MeterReading) -> Void
+        meterChanged: @escaping @MainActor @Sendable (QuickRecordingEngine.MeterReading) -> Void,
+        audioCaptured: @escaping @Sendable (Data) -> Void
     ) async throws {
         if failsToStart { throw QuickRecordingEngine.RecordingError.microphoneDenied }
         callbacks.append(meterChanged)
+        audioCallbacks.append(audioCaptured)
     }
 
     func emit(duration: TimeInterval, session: Int = 0) async {
         await callbacks[session](.init(level: 0.5, duration: duration))
+    }
+
+    /// Delivers 16 kHz mono PCM16 as if the microphone had just captured it.
+    func capture(seconds: Double, session: Int = 0) {
+        let samples = Int(seconds * 16_000)
+        var pcm = Data(capacity: samples * 2)
+        for index in 0..<samples {
+            let value: Int16 = index.isMultiple(of: 2) ? 4_000 : -4_000
+            withUnsafeBytes(of: value.littleEndian) { pcm.append(contentsOf: $0) }
+        }
+        audioCallbacks[session](pcm)
     }
 
     func stop() throws -> QuickRecordingEngine.Result {
@@ -128,6 +142,94 @@ private actor TestQuickRecorder: QuickRecording {
     func cancel() throws {
         cancelCount += 1
         if let cancellationError { throw cancellationError }
+    }
+}
+
+/// Mimics the backend dictation relay: reports `hypothesis` while audio arrives and confirms all of it
+/// as `transcript` when the client commits or finishes.
+private final class TestDictationRelay: DictationStreamConnecting, @unchecked Sendable {
+    private let lock = NSLock()
+    private let rejection: DictationStreamError?
+    private let hypothesis: String
+    private let transcript: String
+    private var transports: [TestDictationTransport] = []
+    private var languages: [String] = []
+
+    init(rejection: DictationStreamError? = nil, hypothesis: String = "hello wor", transcript: String = "Hello world") {
+        self.rejection = rejection
+        self.hypothesis = hypothesis
+        self.transcript = transcript
+    }
+
+    var connectionCount: Int { lock.withLock { languages.count } }
+    var requestedLanguages: [String] { lock.withLock { languages } }
+    var receivedBytes: Int { lock.withLock { transports }.reduce(0) { $0 + $1.receivedBytes } }
+    var allConnectionsClosed: Bool { lock.withLock { transports }.allSatisfy(\.isClosed) }
+
+    func connect(language: String, startByte: Int) async throws -> any DictationStreamTransport {
+        try lock.withLock {
+            languages.append(language)
+            if let rejection { throw rejection }
+            let transport = TestDictationTransport(start: startByte, hypothesis: hypothesis, transcript: transcript)
+            transports.append(transport)
+            return transport
+        }
+    }
+}
+
+private final class TestDictationTransport: DictationStreamTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let hypothesis: String
+    private let transcript: String
+    private let start: Int
+    private var cursor: Int
+    private var committed: Int
+    private var events: [DictationStreamEvent] = []
+    private var closed = false
+
+    init(start: Int, hypothesis: String, transcript: String) {
+        self.start = start
+        self.hypothesis = hypothesis
+        self.transcript = transcript
+        cursor = start
+        committed = start
+    }
+
+    var receivedBytes: Int { lock.withLock { cursor - start } }
+    var isClosed: Bool { lock.withLock { closed } }
+
+    func send(audio: Data) async throws {
+        try lock.withLock {
+            guard !closed else { throw DictationStreamError.connectionClosed }
+            cursor += audio.count
+            events.append(.intermediate(itemID: "item-\(committed)", text: hypothesis))
+        }
+    }
+
+    func send(control: DictationStreamControl) async throws {
+        try lock.withLock {
+            guard !closed else { throw DictationStreamError.connectionClosed }
+            if cursor > committed {
+                events.append(.confirmed(itemID: "item-\(committed)", byteEnd: cursor, text: transcript))
+                committed = cursor
+            }
+            if control == .finish { events.append(.done(byteEnd: cursor)) }
+        }
+    }
+
+    func receive() async throws -> DictationStreamEvent? {
+        while true {
+            let event = try lock.withLock { () throws -> DictationStreamEvent? in
+                guard !closed else { throw DictationStreamError.connectionClosed }
+                return events.isEmpty ? nil : events.removeFirst()
+            }
+            if let event { return event }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    func close() {
+        lock.withLock { closed = true }
     }
 }
 
@@ -751,15 +853,27 @@ struct CompletionSynchronizerTests {
     }
 
     private func transcriptionController(
-        _ h: Harness, recorder: TestQuickRecorder, fileManager: FileManager = .default
+        _ h: Harness, recorder: TestQuickRecorder, fileManager: FileManager = .default,
+        streamConnector: (any DictationStreamConnecting)? = nil
     ) -> TranscriptionController {
         TranscriptionController(
             client: APIClient(
                 baseURL: URL(string: "https://voiceprompt.test/")!,
                 credentials: h.credentials, session: HTTPStub.session()
             ),
-            synchronizer: h.sync, defaults: h.defaults, recorder: recorder, fileManager: fileManager
+            synchronizer: h.sync, clipboard: h.clipboard, defaults: h.defaults,
+            recorder: recorder, fileManager: fileManager,
+            streamConnector: streamConnector
         )
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while !condition(), clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(condition())
     }
 
     private func waitForTranscription(_ controller: TranscriptionController) async throws {
@@ -1034,6 +1148,223 @@ struct CompletionSynchronizerTests {
         #expect(controller.recordingTime == "00:00")
     }
 
+    @Test func liveTranscriptionDefaultsOnAndPersistsOff() throws {
+        let suite = "quick-live-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(QuickTranscriptionDefaults.shouldTranscribeLive(in: defaults))
+        defaults.set(false, forKey: QuickTranscriptionDefaults.liveTranscription)
+        #expect(!QuickTranscriptionDefaults.shouldTranscribeLive(in: defaults))
+    }
+
+    @Test(arguments: [false, true])
+    func liveDictationSavesTheStreamedTextWithoutUploadingTheAudio(refine: Bool) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(refine, forKey: QuickTranscriptionDefaults.refine)
+        h.defaults.set("  Use bullet points.  ", forKey: QuickTranscriptionDefaults.refinementInstructions)
+        // With refinement the phase monitor also polls the session, so both requests need a response.
+        let response = (201, transcript(markdown: "Hello world", refined: refine ? true : nil))
+        HTTPStub.shared.configure([response, response])
+        let relay = TestDictationRelay()
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+        await controller.startListening()
+        #expect(controller.showsLiveText)
+        #expect(controller.liveText.isEmpty)
+        await recorder.capture(seconds: 0.25)
+        try await waitUntil { controller.liveText == "hello wor" }
+        await controller.stopListening()
+        #expect(!controller.showsLiveText)
+        #expect(controller.liveText.isEmpty)
+        let recording = try #require(await recorder.recordings.first)
+        defer { try? FileManager.default.removeItem(at: recording.fileURL) }
+        try await waitForTranscription(controller)
+
+        #expect(controller.lastError == nil)
+        #expect(h.clipboard.values == ["Hello world"])
+        #expect(h.textPaster.pasteCount == 1)
+        #expect(!FileManager.default.fileExists(atPath: recording.fileURL.path))
+        #expect(relay.requestedLanguages == ["auto"])
+        #expect(relay.receivedBytes == 8_000)
+        #expect(relay.allConnectionsClosed)
+        let requests = HTTPStub.shared.recordedRequests
+        #expect(!requests.contains { $0.url?.path == "/v1/transcriptions" })
+        let index = try #require(requests.firstIndex { $0.url?.path == "/v1/dictation/transcripts" })
+        #expect(requests[index].httpMethod == "POST")
+        #expect(requests[index].value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let body = try #require(
+            JSONSerialization.jsonObject(with: HTTPStub.shared.recordedRequestBodies[index]) as? [String: Any]
+        )
+        #expect(body["session_id"] as? String == recording.sessionID.uuidString)
+        #expect(body["text"] as? String == "Hello world")
+        #expect(body["refine"] as? Bool == refine)
+        #expect(body["refinement_instructions"] as? String == (refine ? "Use bullet points." : nil))
+    }
+
+    @Test func meetingHelperAnalyzesConfirmedTextWithoutInterruptingLiveDictation() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        h.defaults.set(true, forKey: QuickTranscriptionDefaults.meetingHelper)
+        HTTPStub.shared.configure([
+            (200, """
+            {"items":[
+              {"kind":"decision","text":"Ship Friday."},
+              {"kind":"action_item","text":"Prepare release notes."},
+              {"kind":"open_question","text":"Who monitors rollout?"}
+            ]}
+            """),
+            (201, transcript(markdown: "We decided to ship Friday.")),
+        ])
+        let relay = TestDictationRelay(transcript: "We decided to ship Friday.")
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+
+        await controller.startListening()
+        await recorder.capture(seconds: 31)
+        try await waitUntil { controller.meetingInsights.count == 3 }
+
+        #expect(controller.captureState == .listening)
+        #expect(controller.meetingInsights.map(\.kind) == [.decision, .actionItem, .openQuestion])
+        #expect(controller.unreadMeetingInsights == 3)
+        #expect(controller.meetingHelperError == nil)
+        controller.copyMeetingInsightsAsMarkdown()
+        #expect(h.clipboard.values == [
+            """
+            ## Decisions
+            - Ship Friday.
+
+            ## Action items
+            - Prepare release notes.
+
+            ## Open questions
+            - Who monitors rollout?
+            """
+        ])
+        let deletedID = try #require(controller.meetingInsights.first {
+            $0.kind == .openQuestion
+        }?.id)
+        controller.deleteMeetingInsight(id: deletedID)
+        #expect(controller.meetingInsights.map(\.kind) == [.decision, .actionItem])
+        await controller.stopListening()
+        try await waitForTranscription(controller)
+
+        let requests = HTTPStub.shared.recordedRequests
+        #expect(requests.first?.url?.path == "/v1/meeting/analyze")
+        #expect(requests.last?.url?.path == "/v1/dictation/transcripts")
+        #expect(h.clipboard.values.last == "We decided to ship Friday.")
+    }
+
+    @Test(arguments: [true, false])
+    func unusableLiveDictationFallsBackToUploadingTheRecording(rejected: Bool) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        HTTPStub.shared.configure([(201, transcript(markdown: "Uploaded recording"))])
+        // A backend without live dictation refuses the stream; a silent stream confirms only blank text.
+        let relay = rejected
+            ? TestDictationRelay(rejection: .rejected(code: "forbidden"))
+            : TestDictationRelay(transcript: "  ")
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+        await controller.startListening()
+        await recorder.capture(seconds: 0.25)
+        if rejected {
+            // A refused stream cannot recover, so the HUD drops its live layout while still recording.
+            try await waitUntil { !controller.isLiveTranscriptionActive }
+            #expect(controller.captureState == .listening)
+        } else {
+            #expect(controller.showsLiveText)
+        }
+        await controller.stopListening()
+        let recording = try #require(await recorder.recordings.first)
+        defer { try? FileManager.default.removeItem(at: recording.fileURL) }
+        try await waitForTranscription(controller)
+
+        #expect(controller.lastError == nil)
+        #expect(h.clipboard.values == ["Uploaded recording"])
+        #expect(HTTPStub.shared.recordedRequests.map { $0.url?.path } == ["/v1/transcriptions"])
+        #expect(relay.connectionCount == 1)
+        #expect(!FileManager.default.fileExists(atPath: recording.fileURL.path))
+    }
+
+    @Test func disabledLiveTranscriptionUploadsTheRecordingWithoutStreaming() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.liveTranscription)
+        HTTPStub.shared.configure([(201, transcript(markdown: "Uploaded recording"))])
+        let relay = TestDictationRelay()
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+        await controller.startListening()
+        #expect(controller.captureState == .listening)
+        #expect(!controller.isLiveTranscriptionActive)
+        #expect(!controller.showsLiveText)
+        await recorder.capture(seconds: 0.25)
+        await controller.stopListening()
+        let recording = try #require(await recorder.recordings.first)
+        defer { try? FileManager.default.removeItem(at: recording.fileURL) }
+        try await waitForTranscription(controller)
+
+        #expect(relay.connectionCount == 0)
+        #expect(HTTPStub.shared.recordedRequests.map { $0.url?.path } == ["/v1/transcriptions"])
+        #expect(h.clipboard.values == ["Uploaded recording"])
+    }
+
+    @Test func failedLiveDictationSaveKeepsTheRecordingWithoutUploadingIt() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        HTTPStub.shared.configure([(503, "{\"detail\":\"Transcript storage unavailable\"}")])
+        let relay = TestDictationRelay()
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+        await controller.startListening()
+        await recorder.capture(seconds: 0.25)
+        await controller.stopListening()
+        let recording = try #require(await recorder.recordings.first)
+        defer { try? FileManager.default.removeItem(at: recording.fileURL) }
+        try await waitForTranscription(controller)
+
+        #expect(try Data(contentsOf: recording.fileURL) == Data("test-audio".utf8))
+        #expect(controller.lastError?.contains("Transcript storage unavailable") == true)
+        #expect(controller.lastError?.contains("Audio saved at: \(recording.fileURL.path)") == true)
+        #expect(HTTPStub.shared.recordedRequests.map { $0.url?.path } == ["/v1/dictation/transcripts"])
+        #expect(h.sync.history.isEmpty)
+        #expect(h.clipboard.values.isEmpty)
+    }
+
+    @Test func cancellingOrFailingToStartARecordingEndsLiveDictation() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        HTTPStub.shared.configure([])
+        let relay = TestDictationRelay()
+        let recorder = TestQuickRecorder()
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+        await controller.startListening()
+        await recorder.capture(seconds: 0.25)
+        try await waitUntil { controller.liveText == "hello wor" }
+        await controller.cancelListening()
+        #expect(controller.captureState == .idle)
+        #expect(!controller.isLiveTranscriptionActive)
+        #expect(controller.liveText.isEmpty)
+        #expect(await recorder.cancelCount == 1)
+        try await waitUntil { relay.allConnectionsClosed }
+
+        let denied = transcriptionController(
+            h, recorder: TestQuickRecorder(failsToStart: true), streamConnector: relay
+        )
+        await denied.startListening()
+        #expect(denied.captureState == .idle)
+        #expect(!denied.isLiveTranscriptionActive)
+        #expect(denied.lastError != nil)
+        try await waitUntil { relay.allConnectionsClosed }
+        #expect(HTTPStub.shared.recordedRequests.isEmpty)
+    }
+
     @Test func hudRendersAtItsCompactAndOriginalExpandedSizes() async throws {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
@@ -1070,6 +1401,70 @@ struct CompletionSynchronizerTests {
                     data,
                     named: "hud-\(minimized ? "minimized" : "expanded")-\(colorScheme == .light ? "light" : "dark").png"
                 )
+            }
+        }
+        await controller.cancelListening()
+    }
+
+    @Test func liveHUDShowsTheLatestWordsAtItsWiderSizes() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: "quickTranscriptionShortcutEnabled")
+        let words = (1...300).map { "slovo\($0)" }.joined(separator: " ")
+        let relay = TestDictationRelay(hypothesis: "Dobrý den, tohle je živý přepis diktátu. \(words) konec")
+        let recorder = TestQuickRecorder()
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+        let shortcut = GlobalShortcutManager(defaults: h.defaults) {}
+        let presentation = TranscriptionOverlayPresentation()
+        await controller.startListening()
+        await recorder.emit(duration: 65)
+        presentation.update(captureState: controller.captureState, hasError: false)
+
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        for spoken in [false, true] {
+            if spoken {
+                await recorder.capture(seconds: 0.1)
+                try await waitUntil { controller.liveText.hasSuffix("konec") }
+            }
+            for minimized in [true, false] {
+                presentation.setMinimized(minimized)
+                for colorScheme in [ColorScheme.light, .dark] {
+                    let view = TranscriptionOverlay(
+                        controller: controller, shortcut: shortcut, presentation: presentation
+                    )
+                    .environment(\.colorScheme, colorScheme)
+                    let expected = minimized
+                        ? TranscriptionOverlayLayout.liveMinimizedSize : TranscriptionOverlayLayout.liveExpandedSize
+                    let hostingView = NSHostingView(rootView: view)
+                    hostingView.appearance = NSAppearance(named: colorScheme == .light ? .aqua : .darkAqua)
+                    let window = NSWindow(
+                        contentRect: NSRect(origin: .zero, size: expected),
+                        styleMask: [.borderless], backing: .buffered, defer: false
+                    )
+                    window.contentView = hostingView
+                    hostingView.layoutSubtreeIfNeeded()
+                    #expect(hostingView.fittingSize == expected)
+                    if spoken && !minimized {
+                        // Expanding during a long dictation shows its latest words.
+                        try await Task.sleep(for: .milliseconds(100))
+                        hostingView.layoutSubtreeIfNeeded()
+                        let scroll = try #require(scrollView(in: hostingView))
+                        let document = try #require(scroll.documentView)
+                        #expect(document.frame.height > scroll.contentSize.height)
+                        #expect(scroll.contentView.bounds.maxY >= document.bounds.maxY - 1)
+                    }
+                    let bitmap = try #require(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
+                    hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
+                    let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                    Attachment.record(
+                        data,
+                        named: "hud-live-\(spoken ? "words" : "waiting")-\(minimized ? "minimized" : "expanded")"
+                            + "-\(colorScheme == .light ? "light" : "dark").png"
+                    )
+                }
             }
         }
         await controller.cancelListening()

@@ -242,6 +242,8 @@ VoicePrompt requires an existing Foundry/Azure AI Services account that supports
 - Speech fast transcription with `MAI-Transcribe-2`.
 - An Azure OpenAI deployment for Luna refinement, normally named
   `gpt-5.6-luna`.
+- Optionally, for live Mac dictation, a `MAI-Transcribe-2-Streaming` deployment,
+  normally named `MAI-Transcribe-2-Streaming`.
 
 Discover candidate Cognitive Services accounts:
 
@@ -273,11 +275,18 @@ Record:
 - `https://<resource>.openai.azure.com`
 - `https://<resource>.cognitiveservices.azure.com`
 - Luna deployment name.
+- Live dictation deployment name, if present.
 
 Do not use a Foundry project URL ending in `/api/projects/<project>`. If Luna is
 missing or MAI-Transcribe-2 is unavailable, guide the user through deploying or
 selecting them in Foundry. Preview availability and terms may require user action
 and cannot be inferred from the resource name.
+
+If the streaming deployment is missing, ask whether the user wants live Mac
+dictation. MAI-Transcribe-2-Streaming is a public preview without an SLA and is
+available only in some regions. If the user wants it, guide them through deploying
+it on the same account. Otherwise, disable live dictation in the next step so the
+Mac uploads every recording.
 
 ### 5. Create the local Terraform configuration
 
@@ -302,6 +311,16 @@ speech_endpoint          = "https://<resource>.cognitiveservices.azure.com"
 speech_model             = "MAI-Transcribe-2"
 cleanup_deployment       = "<luna-deployment-name>"
 ```
+
+For live Mac dictation, set `dictation_stream_deployment` to the streaming
+deployment name; without one, set `dictation_stream_enabled = false`. The example
+sets `api_min_replicas = 1` so a cold start does not delay live words; explain that
+it keeps one API replica running at a continuous cost, and remove it if the user
+prefers scale-to-zero. The example also sets `grant_cognitive_services_user = true`
+because MAI realtime requires a data action that Speech User lacks. Explain that it
+grants Cognitive Services User on the Foundry account, which covers every data
+action there and can list its keys, and get the user's approval. If the user
+declines, remove it and set `dictation_stream_enabled = false`.
 
 Ask for the Azure region and resource-group name only if they cannot be safely
 inferred from existing configuration. Explain that the backend creates billable
@@ -379,7 +398,10 @@ terraform -chdir=infrastructure apply /tmp/voiceprompt.tfplan
 
 For an existing complete deployment, Terraform intentionally ignores later image
 changes. Do not claim that another Terraform apply will roll out the image.
-Resolve the deployed resource names:
+Conversely, an image rollout does not apply Terraform configuration: when the
+variables or infrastructure changed, for example live dictation settings or
+`api_min_replicas`, also plan, summarize, and apply after approval. Terraform keeps
+the deployed image. Resolve the deployed resource names:
 
 ```bash
 NAMES=$(terraform -chdir=infrastructure output -json resource_names)
@@ -425,7 +447,8 @@ API_URL=$(terraform -chdir=infrastructure output -raw api_url)
 curl --fail --silent --show-error "$API_URL/health/ready"
 ```
 
-Require `{"status":"ready"}`. Then verify the deployed refinement contract:
+Require `{"status":"ready"}`. Then verify the deployed refinement and live
+dictation contract:
 
 ```bash
 curl --fail --silent --show-error "$API_URL/openapi.json" \
@@ -437,11 +460,14 @@ curl --fail --silent --show-error "$API_URL/openapi.json" \
       refined_confirmation: (
         .components.schemas.Transcript.properties
         | has("refined")
+      ),
+      live_dictation: (
+        .paths | has("/v1/dictation/transcripts")
       )
     }'
 ```
 
-Both values must be `true`. Container Apps can temporarily route to an older
+All three values must be `true`. Container Apps can temporarily route to an older
 revision during rollout, so retry for a bounded period before diagnosing failure.
 
 When verification fails, inspect current revisions and logs using the
@@ -492,9 +518,20 @@ Guide the user through first launch:
 2. Sign in with an allowlisted Microsoft account.
 3. Grant Microphone permission.
 4. Grant Accessibility permission only if automatic paste is desired.
-5. Record a short quick transcription with **Refine** enabled.
+5. Record a short quick transcription with **Refine** enabled. Unless live
+   dictation is disabled, confirm that words appear in the HUD while speaking.
 6. Confirm the refinement sparkle/status appears and no backend-confirmation
    warning is shown.
+
+If live words never appear, or the HUD returns to its compact layout during the
+recording, search the API logs for `Dictation stream` and follow "Live words do
+not appear or Stop waits before transcribing" in `docs/configuration.md`. If the
+logs show `refused by the provider: InvalidStatus(status=401)` or `status=403`,
+confirm that `grant_cognitive_services_user = true` was applied; a new role
+assignment can take a few minutes to take effect.
+Live dictation failures fall back to uploading the recording, so they do not
+block declaring the installation successful once that upload succeeds; report
+them to the user.
 
 If the sign-in or transcription fails, diagnose it before declaring success.
 

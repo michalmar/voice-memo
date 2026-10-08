@@ -1,16 +1,20 @@
+import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from azure.identity.aio import DefaultAzureCredential
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, status
 from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
 from .auth import Principal, current_principal
-from .config import Settings, get_settings
+from .config import Settings, dictation_stream_url, get_settings
 from .models import (
     ChunkReceipt,
+    DictationTranscriptCreate,
+    MeetingAnalysis,
+    MeetingAnalysisCreate,
     PubSubToken,
     SessionComplete,
     SessionCreate,
@@ -19,9 +23,16 @@ from .models import (
     TranscriptList,
 )
 from .repository import MemoryRepository, Repository
-from .processing import FoundryClient, RefinementClient, SpeechClient, SummaryClient
+from .processing import (
+    FoundryClient,
+    MeetingAnalysisClient,
+    RefinementClient,
+    SpeechClient,
+    SummaryClient,
+)
 from .runtime import create_event_issuer, create_repository
 from .service import SessionService
+from .streaming import MaiStreamingProvider, StreamingProvider, serve_dictation_stream
 
 
 def create_app(
@@ -30,6 +41,8 @@ def create_app(
     speech_client: SpeechClient | None = None,
     refinement_client: RefinementClient | None = None,
     summary_client: SummaryClient | None = None,
+    meeting_analysis_client: MeetingAnalysisClient | None = None,
+    streaming_provider: StreamingProvider | None = None,
 ) -> FastAPI:
     config = settings or get_settings()
     store = repository or create_repository(config)
@@ -37,14 +50,34 @@ def create_app(
     app.state.repository = store
     app.state.settings = config
     app.state.event_token_issuer = create_event_issuer(config)
+    credential: DefaultAzureCredential | None = None
+
+    def azure_credential() -> DefaultAzureCredential:
+        nonlocal credential
+        if credential is None:
+            credential = DefaultAzureCredential()
+        return credential
+
     foundry_client = (
-        FoundryClient(config, DefaultAzureCredential())
-        if speech_client is None or refinement_client is None or summary_client is None
+        FoundryClient(config, azure_credential())
+        if (
+            speech_client is None
+            or refinement_client is None
+            or summary_client is None
+            or meeting_analysis_client is None
+        )
         else None
     )
     app.state.speech_client = speech_client or foundry_client
     app.state.refinement_client = refinement_client or foundry_client
     app.state.summary_client = summary_client or foundry_client
+    app.state.meeting_analysis_client = meeting_analysis_client or foundry_client
+    if streaming_provider is None and (stream_url := dictation_stream_url(config)):
+        streaming_provider = MaiStreamingProvider(
+            stream_url, config.dictation_stream_deployment.strip(), azure_credential()
+        )
+    app.state.dictation_stream_provider = streaming_provider
+    app.state.dictation_stream_slots = asyncio.Semaphore(config.dictation_stream_max_sessions)
 
     def service() -> SessionService:
         return SessionService(app.state.repository, app.state.settings)
@@ -151,6 +184,31 @@ def create_app(
             refinement_instructions,
             app.state.speech_client,
             app.state.refinement_client,
+        )
+
+    @app.post("/v1/dictation/transcripts", response_model=Transcript, status_code=status.HTTP_201_CREATED)
+    async def complete_dictation(
+        body: DictationTranscriptCreate,
+        principal: Principal = Depends(current_principal),
+        sessions: SessionService = Depends(service),
+    ):
+        return await sessions.complete_dictation(principal.subject, body, app.state.refinement_client)
+
+    @app.post("/v1/meeting/analyze", response_model=MeetingAnalysis)
+    async def analyze_meeting(
+        body: MeetingAnalysisCreate,
+        principal: Principal = Depends(current_principal),
+    ):
+        del principal
+        return await app.state.meeting_analysis_client.analyze_meeting(body.context, body.text)
+
+    @app.websocket("/v1/dictation/stream")
+    async def dictation_stream(websocket: WebSocket) -> None:
+        await serve_dictation_stream(
+            websocket,
+            app.state.settings,
+            app.state.dictation_stream_provider,
+            app.state.dictation_stream_slots,
         )
 
     @app.get("/v1/sessions/{session_id}", response_model=SessionView)

@@ -265,6 +265,92 @@
         }
       }
     },
+    "/v1/dictation/transcripts": {
+      "post": {
+        "summary": "Complete Dictation",
+        "operationId": "complete_dictation_v1_dictation_transcripts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DictationTranscriptCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transcript"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v1/meeting/analyze": {
+      "post": {
+        "summary": "Analyze Meeting",
+        "operationId": "analyze_meeting_v1_meeting_analyze_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MeetingAnalysisCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeetingAnalysis"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/v1/sessions/{session_id}": {
       "get": {
         "summary": "Get Session",
@@ -513,6 +599,51 @@
         ],
         "title": "ChunkReceipt"
       },
+      "DictationTranscriptCreate": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Session Id"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 200000,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "locale": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Locale",
+            "default": "cs-CZ"
+          },
+          "refine": {
+            "type": "boolean",
+            "title": "Refine",
+            "default": false
+          },
+          "refinement_instructions": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refinement Instructions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "text"
+        ],
+        "title": "DictationTranscriptCreate",
+        "description": "Text a client already transcribed through the live dictation stream."
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -525,6 +656,67 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "MeetingAnalysis": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MeetingInsight"
+            },
+            "type": "array",
+            "maxItems": 24,
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "title": "MeetingAnalysis"
+      },
+      "MeetingAnalysisCreate": {
+        "properties": {
+          "context": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Context",
+            "default": ""
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 12000,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "MeetingAnalysisCreate",
+        "description": "A newly confirmed transcript span plus a small overlapping context window."
+      },
+      "MeetingInsight": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "decision",
+              "action_item",
+              "open_question"
+            ],
+            "title": "Kind"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "text"
+        ],
+        "title": "MeetingInsight"
       },
       "PubSubToken": {
         "properties": {

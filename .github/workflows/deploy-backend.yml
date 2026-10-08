@@ -159,6 +159,7 @@ jobs:
           operation = schema["paths"]["/v1/transcriptions"]["post"]
           assert any(item.get("name") == "X-Refine" for item in operation["parameters"])
           assert "refined" in schema["components"]["schemas"]["Transcript"]["properties"]
+          assert "/v1/dictation/transcripts" in schema["paths"]
           PY
             then
               break

@@ -41,7 +41,52 @@ def test_health_and_openapi_contract():
     assert "/v1/sessions" in schema["paths"]
     assert "/v1/sessions/{session_id}/chunks/{sequence}" in schema["paths"]
     assert "/v1/transcriptions" in schema["paths"]
+    assert "/v1/meeting/analyze" in schema["paths"]
     assert "/v1/transcripts/{transcript_id}/summarize" in schema["paths"]
+
+
+def test_meeting_analysis_returns_typed_luna_items():
+    analyzer = AsyncMock()
+    analyzer.analyze_meeting.return_value = {
+        "items": [
+            {"kind": "decision", "text": "Ship on Friday."},
+            {"kind": "action_item", "text": "Marta will prepare the release notes."},
+            {"kind": "open_question", "text": "Who will monitor the rollout?"},
+        ]
+    }
+    client = TestClient(create_app(
+        MemoryRepository(),
+        Settings(environment="test", allow_development_auth=True),
+        meeting_analysis_client=analyzer,
+    ))
+
+    response = client.post(
+        "/v1/meeting/analyze",
+        headers={"Authorization": "Bearer " + "dev:test-owner"},
+        json={"context": "Earlier discussion.", "text": "New confirmed transcript."},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["items"][0] == {"kind": "decision", "text": "Ship on Friday."}
+    analyzer.analyze_meeting.assert_awaited_once_with(
+        "Earlier discussion.", "New confirmed transcript."
+    )
+
+
+def test_meeting_analysis_rejects_blank_or_oversized_chunks():
+    client = TestClient(create_app(
+        MemoryRepository(),
+        Settings(environment="test", allow_development_auth=True),
+        meeting_analysis_client=AsyncMock(),
+    ))
+    headers = {"Authorization": "Bearer " + "dev:test-owner"}
+
+    assert client.post(
+        "/v1/meeting/analyze", headers=headers, json={"context": "", "text": "   "}
+    ).status_code == 422
+    assert client.post(
+        "/v1/meeting/analyze", headers=headers, json={"context": "x" * 4_001, "text": "Meeting"}
+    ).status_code == 422
 
 
 def test_development_auth_is_explicit():

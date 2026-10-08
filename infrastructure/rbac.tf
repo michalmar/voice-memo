@@ -41,3 +41,14 @@ resource "azurerm_role_assignment" "speech" {
   role_definition_name = "Cognitive Services Speech User"
   principal_id         = azurerm_user_assigned_identity.workload.principal_id
 }
+
+# Live dictation needs Microsoft.CognitiveServices/accounts/MAI/realtime/action,
+# which the Speech and OpenAI roles lack. Cognitive Services User grants every
+# data action on the account and can also list keys, so it is opt-in.
+resource "azurerm_role_assignment" "cognitive_services_user" {
+  count = var.grant_cognitive_services_user && var.foundry_resource_id != "" ? 1 : 0
+
+  scope                = var.foundry_resource_id
+  role_definition_name = "Cognitive Services User"
+  principal_id         = azurerm_user_assigned_identity.workload.principal_id
+}

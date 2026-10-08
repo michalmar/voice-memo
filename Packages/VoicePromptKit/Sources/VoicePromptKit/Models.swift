@@ -30,6 +30,78 @@ public struct CompleteSessionRequest: Codable, Sendable {
     }
 }
 
+public struct DictationTranscriptRequest: Codable, Sendable {
+    public let sessionID: UUID
+    public let text: String
+    public let locale: String
+    public let refine: Bool
+    public let refinementInstructions: String?
+
+    public init(
+        sessionID: UUID,
+        text: String,
+        locale: String = "cs-CZ",
+        refine: Bool = false,
+        refinementInstructions: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.text = text
+        self.locale = locale
+        self.refine = refine
+        self.refinementInstructions = refinementInstructions
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case text, locale, refine
+        case sessionID = "session_id"
+        case refinementInstructions = "refinement_instructions"
+    }
+}
+
+public enum MeetingInsightKind: String, Codable, Hashable, Sendable {
+    case decision
+    case actionItem = "action_item"
+    case openQuestion = "open_question"
+}
+
+public struct MeetingInsight: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let kind: MeetingInsightKind
+    public let text: String
+
+    public init(id: UUID = UUID(), kind: MeetingInsightKind, text: String) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, text
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = UUID()
+        kind = try container.decode(MeetingInsightKind.self, forKey: .kind)
+        text = try container.decode(String.self, forKey: .text)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(text, forKey: .text)
+    }
+}
+
+public struct MeetingAnalysis: Codable, Equatable, Sendable {
+    public let items: [MeetingInsight]
+}
+
+struct MeetingAnalysisRequest: Codable, Sendable {
+    let context: String
+    let text: String
+}
+
 public struct Session: Codable, Identifiable, Sendable {
     public let id: UUID
     public let status: SessionStatus

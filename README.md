@@ -8,8 +8,9 @@ Swift package, a FastAPI backend, and private Azure infrastructure.
 
 - `Apple/VoicePromptIOS` — immediate local recording, 30-second AAC/M4A segments,
   resilient upload queue, background-audio capability, hold-to-talk and start/stop UI.
-- `Apple/VoicePromptMac` — Dockless menu-bar app, Web PubSub completion listener,
-  exactly-once clipboard delivery, native notification, and 48-hour history.
+- `Apple/VoicePromptMac` — Dockless menu-bar app, live dictation HUD, Web PubSub
+  completion listener, exactly-once clipboard delivery, native notification, and
+  48-hour history.
 - `Packages/VoicePromptKit` — versioned models, API client, Keychain storage, retries,
   and durable upload metadata.
 - `backend` — authenticated FastAPI API, idempotent worker, retention job, Foundry
@@ -54,20 +55,50 @@ microphone before the authenticated request begins, so another recording can sta
 while earlier audio is transcribing. Cancel deletes the local recording without
 sending it.
 
-Recording starts with a minimized HUD showing only a 17-bar, audio-reactive waveform
-and a small **Stop** button. Click the waveform to expand it to the full HUD, with an
-elapsed **MM:SS** timer, **Refine**, **Cancel**, and a minimize control. The timer tracks
+Recording starts with a minimized HUD showing a 17-bar, audio-reactive waveform,
+icon-labeled **Refine with Luna** and **Meeting helper** switches, and a small
+**Stop** button. Meeting helper is off by default. Click the waveform to expand it to the
+full HUD, which adds an elapsed **MM:SS** timer, **Cancel**, and a minimize control.
+Both switches stay visible in both layouts; hover over either icon to see what it does.
+The timer tracks
 recorded audio from the beginning and keeps counting while minimized. Processing
 and errors automatically use the expanded HUD.
+
+With **Show live transcription while recording** enabled in Settings (the default),
+words appear while you speak. The Mac streams 16 kHz PCM audio through the API's
+authenticated WebSocket relay to MAI-Transcribe-2-Streaming, a public-preview model.
+The minimized HUD widens to show the latest words, and the expanded HUD shows the
+full transcript as it scrolls. Stop saves the confirmed live text with
+`POST /v1/dictation/transcripts`, applying the same optional Luna refinement, without
+uploading the audio. If live dictation is off, unavailable, or refused, or the live
+transcript is incomplete or empty, Stop uploads the local recording as before.
+
+When **Meeting helper** is enabled, stable confirmed text is divided at sentence
+boundaries or roughly every 15 seconds. Each request includes a bounded overlapping
+context window and is sent independently of the live audio stream to
+`POST /v1/meeting/analyze`. Luna returns only newly introduced decisions, action
+items, and open questions. The expanded HUD groups the items into a scrollable area;
+the minimized HUD shows a badge when new items arrive. The helper header can copy all
+detected items to the clipboard as grouped Markdown, and each row has an immediate
+delete action. Analysis failures stay inline in the helper section and never interrupt
+streaming transcription. Meeting-analysis chunks and results are not persisted by the API.
 
 ```mermaid
 flowchart LR
     Start["Configured shortcut<br/>or menu action"] --> Record["Record M4A locally"]
+    Record -.->|"Live transcription on"| Live["WebSocket relay to<br/>MAI-Transcribe-2-Streaming"]
+    Live -.-> Words["Live words in HUD"]
+    Words -.->|"Meeting helper on"| Analyze["Overlapping confirmed-text chunks<br/>POST /v1/meeting/analyze"]
+    Analyze -.-> HelperLuna["GPT-5.6 Luna"]
+    HelperLuna -.-> Insights["Decisions, actions, questions<br/>in scrollable HUD"]
     Record --> Stop{"Stop or cancel?"}
     Stop -->|Cancel| Delete["Delete local audio"]
-    Stop -->|Stop| API["POST /v1/transcriptions"]
+    Stop -->|Stop| Complete{"Complete live<br/>transcript?"}
+    Complete -->|Yes| Text["POST /v1/dictation/transcripts<br/>text only"]
+    Complete -->|No| API["POST /v1/transcriptions<br/>M4A upload"]
     API --> MAI["MAI-Transcribe-2"]
     MAI --> Choice{"Refine enabled?"}
+    Text --> Choice
     Choice -->|Yes| Luna["GPT-5.6 Luna"]
     Choice -->|No| Store["Store private transcript blob<br/>+ Table metadata; 48-hour expiry"]
     Luna --> Store
@@ -80,6 +111,7 @@ flowchart LR
 The direct Mac request does not upload audio to Blob Storage. The API temporarily converts
 the request audio to WAV, sends it to the Foundry Speech endpoint, and optionally
 runs Luna with the built-in prompt plus the user's Mac-specific instructions.
+Live audio passes through the relay to Foundry and is neither stored nor logged.
 The resulting text is stored in private Blob Storage, with small metadata and a
 blob reference in Table Storage, and returned in the same HTTP
 response. Raw text is checkpointed before Luna runs so a refinement or final-save

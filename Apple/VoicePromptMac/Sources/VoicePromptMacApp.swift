@@ -26,14 +26,20 @@ struct VoicePromptMacApp: App {
         )
         let authorization = EntraAuthorizationCoordinator(configuration: configuration)
         let client = APIClient(baseURL: baseURL, credentials: credentials)
+        let clipboard = SystemClipboard()
         let sync = CompletionSynchronizer(
             client: client, credentials: credentials,
-            clipboard: SystemClipboard(), textPaster: SystemTextPaster(),
+            clipboard: clipboard, textPaster: SystemTextPaster(),
             notifications: SystemNotifications(),
             signIn: { try await authorization.signIn(using: credentials) },
             signOut: { await credentials.signOut() }
         )
-        let transcription = TranscriptionController(client: client, synchronizer: sync)
+        let transcription = TranscriptionController(
+            client: client,
+            synchronizer: sync,
+            clipboard: clipboard,
+            streamConnector: URLSessionDictationStreamConnector(baseURL: baseURL, credentials: credentials)
+        )
         let shortcut = GlobalShortcutManager {
             Task { await transcription.startListening() }
         }
@@ -66,6 +72,15 @@ struct VoicePromptMacApp: App {
             overlay.update()
         }
         .onChange(of: transcription.lastError) {
+            overlay.update()
+        }
+        .onChange(of: transcription.isLiveTranscriptionActive) {
+            overlay.update()
+        }
+        .onChange(of: transcription.meetingHelperEnabled) {
+            overlay.update()
+        }
+        .onChange(of: transcription.meetingInsights) {
             overlay.update()
         }
     }

@@ -250,10 +250,14 @@ locals {
     { name = "VOICEPROMPT_SPEECH_ENDPOINT", value = var.speech_endpoint },
     { name = "VOICEPROMPT_SPEECH_MODEL", value = var.speech_model },
     { name = "VOICEPROMPT_SPEECH_API_VERSION", value = var.speech_api_version },
+    { name = "VOICEPROMPT_DICTATION_STREAM_ENABLED", value = tostring(var.dictation_stream_enabled) },
+    { name = "VOICEPROMPT_DICTATION_STREAM_DEPLOYMENT", value = var.dictation_stream_deployment },
     { name = "VOICEPROMPT_CLEANUP_DEPLOYMENT", value = var.cleanup_deployment },
     { name = "VOICEPROMPT_SUMMARY_DEPLOYMENT", value = var.summary_deployment },
     { name = "VOICEPROMPT_WEB_PUBSUB_ENDPOINT", value = "https://${azurerm_web_pubsub.main.hostname}" },
     { name = "APPLICATIONINSIGHTS_CONNECTION_STRING", value = azurerm_application_insights.main.connection_string },
+    ], try(trimspace(var.dictation_stream_endpoint), "") == "" ? [] : [
+    { name = "VOICEPROMPT_DICTATION_STREAM_ENDPOINT", value = var.dictation_stream_endpoint },
     ], var.cleanup_temperature == null ? [] : [
     { name = "VOICEPROMPT_CLEANUP_TEMPERATURE", value = tostring(var.cleanup_temperature) },
   ])
@@ -284,6 +288,8 @@ resource "azurerm_container_app" "api" {
   depends_on = [
     azurerm_role_assignment.registry,
     azurerm_role_assignment.storage,
+    azurerm_role_assignment.speech,
+    azurerm_role_assignment.cognitive_services_user,
     azurerm_role_assignment.web_pubsub,
     azurerm_private_endpoint.storage,
     azapi_resource.tables,
@@ -302,7 +308,7 @@ resource "azurerm_container_app" "api" {
   }
 
   template {
-    min_replicas = 0
+    min_replicas = var.api_min_replicas
     max_replicas = 2
     container {
       name   = "api"

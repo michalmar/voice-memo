@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from voiceprompt.config import Settings
+from voiceprompt.config import Settings, dictation_stream_url
 
 
 @pytest.mark.parametrize(
@@ -41,3 +41,43 @@ def test_transcript_storage_configuration(monkeypatch):
     settings = Settings(_env_file=None)
     assert settings.transcripts_container == "private-transcripts"
     assert settings.transcript_ttl_hours == 72
+
+
+REALTIME = "wss://demo-swe.services.ai.azure.com/mai/v1/realtime?intent=transcription"
+
+
+@pytest.mark.parametrize(
+    "speech_endpoint,stream_endpoint",
+    [
+        ("https://demo-swe.cognitiveservices.azure.com/", ""),
+        ("https://demo-swe.cognitiveservices.azure.com", ""),
+        ("", "https://demo-swe.openai.azure.com"),
+        ("https://other.cognitiveservices.azure.com", "https://DEMO-SWE.services.ai.azure.com/"),
+    ],
+)
+def test_dictation_stream_url_derives_the_foundry_realtime_endpoint(speech_endpoint, stream_endpoint):
+    settings = Settings(_env_file=None, speech_endpoint=speech_endpoint, dictation_stream_endpoint=stream_endpoint)
+    assert dictation_stream_url(settings) == REALTIME
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"dictation_stream_enabled": False},
+        {"dictation_stream_deployment": " "},
+        {"speech_endpoint": ""},
+        {"speech_endpoint": "http://demo-swe.cognitiveservices.azure.com"},
+        {"speech_endpoint": "https://demo-swe.cognitiveservices.azure.com/speechtotext"},
+        {"speech_endpoint": "https://demo-swe.cognitiveservices.azure.com:8443"},
+        {"speech_endpoint": "https://demo-swe.cognitiveservices.azure.com/?key=secret"},
+        {"speech_endpoint": "https://user@demo-swe.cognitiveservices.azure.com"},
+    ],
+)
+def test_dictation_stream_url_is_disabled_for_unusable_configuration(overrides):
+    values = {"speech_endpoint": "https://demo-swe.cognitiveservices.azure.com"} | overrides
+    assert dictation_stream_url(Settings(_env_file=None, **values)) is None
+
+
+def test_dictation_stream_session_limit_is_bounded():
+    with pytest.raises(ValidationError):
+        Settings(dictation_stream_max_sessions=0)

@@ -1,5 +1,6 @@
 import hashlib
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 from .config import Settings
 from .models import (
     ChunkReceipt,
+    DictationTranscriptCreate,
     SessionComplete,
     SessionCreate,
     SessionRecord,
@@ -22,6 +24,9 @@ from .repository import Repository
 
 
 logger = logging.getLogger(__name__)
+
+# Dictation sessions carry text from the live stream; the PCM is never uploaded or stored.
+DICTATION_AUDIO_FORMAT = "pcm16"
 
 
 class SpeechTranscriber(Protocol):
@@ -42,10 +47,11 @@ class SessionService:
         self.settings = settings
 
     async def create(self, owner: str, request: SessionCreate) -> SessionRecord:
+        return await self._create_session(SessionRecord(owner=owner, **request.model_dump()))
+
+    async def _create_session(self, session: SessionRecord) -> SessionRecord:
         try:
-            return await self.repository.create_session(
-                SessionRecord(owner=owner, **request.model_dump())
-            )
+            return await self.repository.create_session(session)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail="Session ID already exists with different metadata") from exc
 
@@ -190,13 +196,55 @@ class SessionService:
             owner,
             SessionCreate(id=session_id, audio_format=audio_format, locale=locale),
         )
+        return await self._deliver_immediately(
+            session,
+            lambda: speech.transcribe(audio, locale, None),
+            refine,
+            refinement_instructions,
+            refinement,
+        )
+
+    async def complete_dictation(
+        self,
+        owner: str,
+        request: DictationTranscriptCreate,
+        refinement: TranscriptRefiner,
+    ) -> TranscriptRecord:
+        session = await self._create_session(
+            SessionRecord(
+                id=request.session_id,
+                owner=owner,
+                audio_format=DICTATION_AUDIO_FORMAT,
+                locale=request.locale,
+            )
+        )
+
+        async def dictated_text() -> str:
+            return request.text
+
+        return await self._deliver_immediately(
+            session,
+            dictated_text,
+            request.refine,
+            request.refinement_instructions,
+            refinement,
+        )
+
+    async def _deliver_immediately(
+        self,
+        session: SessionRecord,
+        transcribe: Callable[[], Awaitable[str]],
+        refine: bool,
+        refinement_instructions: str | None,
+        refinement: TranscriptRefiner,
+    ) -> TranscriptRecord:
         session.status = SessionStatus.TRANSCRIBING
         session.error_code = None
         await self.repository.save_session(session)
         failure_code = "speech_failed"
         checkpoint: TranscriptionCheckpoint | None = None
         try:
-            markdown = await speech.transcribe(audio, locale, None)
+            markdown = await transcribe()
             if refine:
                 failure_code = "checkpoint_persistence_failed"
                 now = datetime.now(UTC)
@@ -220,7 +268,7 @@ class SessionService:
             await self.repository.save_session(session)
             return transcript
         except Exception:
-            logger.exception("Immediate transcription %s failed: %s", session_id, failure_code)
+            logger.exception("Immediate transcription %s failed: %s", session.id, failure_code)
             session.status = SessionStatus.FAILED
             session.error_code = failure_code
             await self.repository.save_session(session)

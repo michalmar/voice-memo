@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from .audio import to_speech_wav
 from .config import Settings
-from .models import SessionStatus
+from .models import MeetingAnalysis, SessionStatus
 from .repository import Repository
 from .service import SessionService
 from .stitching import stitch_segments
@@ -27,6 +27,10 @@ class RefinementClient(Protocol):
 
 class SummaryClient(Protocol):
     async def summarize(self, transcript: str) -> str: ...
+
+
+class MeetingAnalysisClient(Protocol):
+    async def analyze_meeting(self, context: str, text: str) -> MeetingAnalysis: ...
 
 
 class CombinedPhrase(BaseModel):
@@ -149,6 +153,39 @@ class FoundryClient:
             if not summary:
                 raise ValueError("Foundry returned an empty meeting summary")
             return summary
+
+    async def analyze_meeting(self, context: str, text: str) -> MeetingAnalysis:
+        system = (
+            "You extract live meeting intelligence from a rolling transcript. The context overlaps the previous "
+            "request and is provided only to resolve references. Return only items newly stated or materially "
+            "completed in NEW TRANSCRIPT; never repeat an item supported only by OVERLAP CONTEXT. Extract: "
+            "decision for explicit choices or agreements, action_item for concrete follow-up work, and "
+            "open_question for unresolved questions or blockers. Preserve the transcript language. Be concise, "
+            "do not infer owners, deadlines, decisions, or questions that were not stated. Return strict JSON "
+            'with this shape: {"items":[{"kind":"decision|action_item|open_question","text":"..."}]}. '
+            "Return an empty items array when there is nothing important."
+        )
+        user = f"OVERLAP CONTEXT:\n{context or '(none)'}\n\nNEW TRANSCRIPT:\n{text}"
+        url = (
+            f"{self.settings.foundry_endpoint.rstrip('/')}/openai/deployments/"
+            f"{self.settings.cleanup_deployment}/chat/completions"
+        )
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(
+                url,
+                params={"api-version": self.settings.foundry_api_version},
+                headers={**await self._headers(), "Content-Type": "application/json"},
+                json={"messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ]},
+            )
+            response.raise_for_status()
+            content = ChatCompletion.model_validate(response.json()).choices[0].message.content.strip()
+            if content.startswith("```") and content.endswith("```"):
+                lines = content.splitlines()
+                content = "\n".join(lines[1:-1]).strip()
+            return MeetingAnalysis.model_validate_json(content)
 
 
 class Processor:

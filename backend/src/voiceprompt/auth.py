@@ -72,14 +72,25 @@ _bearer = HTTPBearer(auto_error=False)
 _validator = EntraTokenValidator()
 
 
+def bearer_token(authorization: str | None) -> str | None:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return None
+    return token
+
+
+async def authenticate(token: str | None, settings: Settings) -> Principal:
+    if settings.allow_development_auth and token and token.startswith("dev:"):
+        return Principal(subject=token.removeprefix("dev:"), tenant_id="development")
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if not settings.entra_tenant_id or not settings.entra_audience:
+        raise HTTPException(status_code=503, detail="Authentication is not configured")
+    return await _validator.validate(token, settings)
+
+
 async def current_principal(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     settings: Settings = Depends(get_settings),
 ) -> Principal:
-    if settings.allow_development_auth and credentials and credentials.credentials.startswith("dev:"):
-        return Principal(subject=credentials.credentials.removeprefix("dev:"), tenant_id="development")
-    if not credentials or credentials.scheme.lower() != "bearer":
-        raise HTTPException(status_code=401, detail="Authentication required")
-    if not settings.entra_tenant_id or not settings.entra_audience:
-        raise HTTPException(status_code=503, detail="Authentication is not configured")
-    return await _validator.validate(credentials.credentials, settings)
+    return await authenticate(credentials.credentials if credentials else None, settings)

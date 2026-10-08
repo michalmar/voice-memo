@@ -8,6 +8,7 @@ struct SettingsView: View {
     @AppStorage("backendURL") private var backendURL =
         Bundle.main.object(forInfoDictionaryKey: "BACKEND_URL") as? String ?? "https://voiceprompt.invalid/"
     @AppStorage("pasteQuickTranscription") private var pasteQuickTranscription = true
+    @AppStorage(QuickTranscriptionDefaults.liveTranscription) private var liveTranscription = true
     @AppStorage(QuickTranscriptionDefaults.refinementInstructions)
     private var refinementInstructions = ""
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -28,6 +29,10 @@ struct SettingsView: View {
                     ShortcutRecorder(manager: shortcut)
                         .disabled(!shortcut.isEnabled)
                 }
+                Toggle("Show live transcription while recording", isOn: $liveTranscription)
+                Text("Streams audio to MAI-Transcribe-2-Streaming so words appear in the recording HUD as you speak, and skips the upload after you stop. If live transcription is unavailable, VoicePrompt transcribes the saved recording instead.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Paste text into the active app", isOn: $pasteQuickTranscription)
                 if pasteQuickTranscription {
                     LabeledContent(

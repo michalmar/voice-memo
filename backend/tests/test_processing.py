@@ -195,6 +195,40 @@ async def test_foundry_meeting_summary_uses_sol_and_requested_prompt(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_foundry_meeting_analysis_uses_luna_and_strict_chunk_prompt(monkeypatch):
+    settings = Settings(
+        environment="test", foundry_endpoint="https://example.openai.azure.com/",
+    )
+    credential = AsyncMock(spec=AsyncTokenCredential)
+    credential.get_token.return_value = AccessToken("test-token", 9999999999)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/openai/deployments/gpt-5.6-luna/chat/completions"
+        payload = json.loads(request.content)
+        assert "never repeat an item supported only by OVERLAP CONTEXT" in payload["messages"][0]["content"]
+        assert payload["messages"][1]["content"] == (
+            "OVERLAP CONTEXT:\nWe discussed timing.\n\n"
+            "NEW TRANSCRIPT:\nWe decided to ship Friday. Who owns monitoring?"
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+            "items": [
+                {"kind": "decision", "text": "Ship Friday."},
+                {"kind": "open_question", "text": "Who owns monitoring?"},
+            ]
+        })}}]})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr("voiceprompt.processing.httpx.AsyncClient", lambda **kwargs: http_client)
+
+    result = await FoundryClient(settings, credential).analyze_meeting(
+        "We discussed timing.", "We decided to ship Friday. Who owns monitoring?"
+    )
+
+    assert [item.kind for item in result.items] == ["decision", "open_question"]
+    assert [item.text for item in result.items] == ["Ship Friday.", "Who owns monitoring?"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("payload", [{}, {"choices": []}, {"choices": [{"message": {"content": ""}}]}])
 async def test_foundry_meeting_summary_rejects_invalid_result(monkeypatch, payload):
     credential = AsyncMock(spec=AsyncTokenCredential)
