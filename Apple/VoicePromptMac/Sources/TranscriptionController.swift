@@ -49,6 +49,8 @@ final class TranscriptionController: ObservableObject {
     @Published private(set) var unreadMeetingInsights = 0
     @Published private(set) var meetingHelperError: String?
     @Published private(set) var meetingHelperIsAnalyzing = false
+    /// Items the latest analysis added or changed, highlighted briefly in the HUD.
+    @Published private(set) var highlightedMeetingInsightIDs: Set<String> = []
     @Published private var processingPhases: [UUID: ProcessingPhase] = [:]
     @Published private var refinementRequests: Set<UUID> = []
 
@@ -58,11 +60,15 @@ final class TranscriptionController: ObservableObject {
     private var stream: DictationStreamSession?
     private var liveTextTask: Task<Void, Never>?
     private var confirmedTextTask: Task<Void, Never>?
-    private var confirmedLiveText = ""
-    private var meetingChunker = MeetingAnalysisChunker()
-    private var meetingAnalysisTasks: [UUID: Task<Void, Never>] = [:]
+    private var meetingWindow = MeetingTranscriptWindow()
+    private var meetingLedger = MeetingLedger()
+    /// At most one analysis runs at a time so each one sees the minutes the previous one produced.
+    private var meetingAnalysisTask: Task<Void, Never>?
+    private var meetingDueTask: Task<Void, Never>?
+    private var meetingHighlightTask: Task<Void, Never>?
     private var meetingAnalysisGeneration = UUID()
-    private var activeMeetingAnalysisCount = 0
+    private var meetingFlushRequested = false
+    private let now: () -> Date
     private let client: APIClient
     private let synchronizer: CompletionSynchronizer
     private let clipboard: any ClipboardWriting
@@ -107,8 +113,10 @@ final class TranscriptionController: ObservableObject {
         defaults: UserDefaults = .standard,
         recorder: (any QuickRecording)? = nil,
         fileManager: FileManager = .default,
-        streamConnector: (any DictationStreamConnecting)? = nil
+        streamConnector: (any DictationStreamConnecting)? = nil,
+        now: @escaping () -> Date = Date.init
     ) {
+        self.now = now
         self.client = client
         self.synchronizer = synchronizer
         self.clipboard = clipboard ?? SystemClipboard()
@@ -241,8 +249,10 @@ final class TranscriptionController: ObservableObject {
         clipboard.copy(markdown)
     }
 
-    func deleteMeetingInsight(id: UUID) {
-        meetingInsights.removeAll { $0.id == id }
+    func deleteMeetingInsight(id: String) {
+        meetingLedger.delete(id: id)
+        meetingInsights = meetingLedger.items
+        highlightedMeetingInsightIDs.remove(id)
         unreadMeetingInsights = min(unreadMeetingInsights, meetingInsights.count)
     }
 
@@ -268,7 +278,8 @@ final class TranscriptionController: ObservableObject {
         confirmedTextTask = Task { [weak self] in
             for await text in stream.confirmedUpdates {
                 guard let self, self.stream === stream else { return }
-                self.confirmedLiveText = text
+                // Collected even while the helper is off, so turning it on mid-meeting has context.
+                self.meetingWindow.ingest(confirmedText: text, now: self.now())
                 self.submitMeetingAnalysis(force: false)
             }
         }
@@ -288,71 +299,100 @@ final class TranscriptionController: ObservableObject {
 
     private func resetMeetingHelper() {
         cancelMeetingAnalysis()
-        meetingAnalysisGeneration = UUID()
-        meetingChunker.reset()
-        confirmedLiveText = ""
-        meetingInsights = []
-        unreadMeetingInsights = 0
-        meetingHelperError = nil
+        meetingWindow = MeetingTranscriptWindow()
     }
 
+    /// Stops pending analysis work. Uncommitted text stays pending, so it is analyzed again if the helper resumes.
     private func cancelMeetingAnalysis(clearInsights: Bool = true) {
         meetingAnalysisGeneration = UUID()
-        meetingAnalysisTasks.values.forEach { $0.cancel() }
-        meetingAnalysisTasks.removeAll()
-        activeMeetingAnalysisCount = 0
+        meetingAnalysisTask?.cancel()
+        meetingAnalysisTask = nil
+        meetingDueTask?.cancel()
+        meetingDueTask = nil
+        meetingFlushRequested = false
         meetingHelperIsAnalyzing = false
         meetingHelperError = nil
         if clearInsights {
+            meetingLedger = MeetingLedger()
             meetingInsights = []
             unreadMeetingInsights = 0
+            meetingHighlightTask?.cancel()
+            highlightedMeetingInsightIDs = []
         }
     }
 
+    /// Sends the next analysis when one is due. A forced flush, requested when recording stops, analyzes the
+    /// remaining text as soon as any running analysis finishes.
     private func submitMeetingAnalysis(force: Bool) {
-        guard meetingHelperEnabled, isLiveTranscriptionActive else { return }
-        guard let chunk = meetingChunker.nextChunk(confirmedText: confirmedLiveText, force: force) else { return }
-        let requestID = UUID()
+        if force { meetingFlushRequested = true }
+        guard meetingAnalysisTask == nil,
+              meetingHelperEnabled,
+              isLiveTranscriptionActive || meetingFlushRequested
+        else { return }
+        let flush = meetingFlushRequested
+        meetingFlushRequested = false
+        meetingDueTask?.cancel()
+        meetingDueTask = nil
+        guard let snapshot = meetingWindow.nextSnapshot(now: now(), force: flush) else {
+            scheduleMeetingAnalysisWhenDue()
+            return
+        }
+        let request = MeetingAnalysisRequest(
+            digest: snapshot.digest,
+            expiredTranscript: snapshot.expiredTranscript,
+            transcript: snapshot.transcript,
+            newTranscript: snapshot.newTranscript,
+            items: meetingLedger.requestItems,
+            dismissed: meetingLedger.dismissed
+        )
         let generation = meetingAnalysisGeneration
-        activeMeetingAnalysisCount += 1
         meetingHelperIsAnalyzing = true
-        meetingAnalysisTasks[requestID] = Task { [weak self] in
+        meetingAnalysisTask = Task { [weak self] in
             guard let self else { return }
+            let analysis: MeetingAnalysis
             do {
-                let analysis = try await client.analyzeMeeting(context: chunk.context, text: chunk.text)
-                guard !Task.isCancelled, generation == meetingAnalysisGeneration else { return }
-                appendMeetingInsights(analysis.items)
-                meetingHelperError = nil
-            } catch is CancellationError {
-                return
+                analysis = try await client.analyzeMeeting(request)
             } catch {
-                guard generation == meetingAnalysisGeneration else { return }
+                guard !Task.isCancelled, generation == meetingAnalysisGeneration else { return }
+                meetingAnalysisTask = nil
+                meetingHelperIsAnalyzing = false
                 meetingHelperError = error.localizedDescription
                 logger.error("Meeting helper analysis failed: \(error.localizedDescription, privacy: .private)")
+                return
             }
-            finishMeetingAnalysis(requestID)
+            guard !Task.isCancelled, generation == meetingAnalysisGeneration else { return }
+            meetingAnalysisTask = nil
+            meetingHelperIsAnalyzing = false
+            meetingHelperError = nil
+            meetingWindow.commit(snapshot, digest: analysis.digest)
+            applyMeetingOperations(analysis.operations)
+            submitMeetingAnalysis(force: false)
         }
     }
 
-    private func appendMeetingInsights(_ incoming: [MeetingInsight]) {
-        var seen = Set(meetingInsights.map {
-            "\($0.kind.rawValue):\($0.text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current))"
-        })
-        let unique = incoming.filter { insight in
-            let normalized = insight.text.folding(
-                options: [.caseInsensitive, .diacriticInsensitive], locale: .current
-            )
-            let key = "\(insight.kind.rawValue):\(normalized)"
-            return seen.insert(key).inserted
+    /// Re-checks pending text once it is due by time, so speech followed by silence is still analyzed.
+    private func scheduleMeetingAnalysisWhenDue() {
+        guard isLiveTranscriptionActive, let delay = meetingWindow.secondsUntilDue(now: now()) else { return }
+        meetingDueTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(delay, 1)))
+            guard !Task.isCancelled, let self else { return }
+            meetingDueTask = nil
+            submitMeetingAnalysis(force: false)
         }
-        meetingInsights.append(contentsOf: unique)
-        unreadMeetingInsights += unique.count
     }
 
-    private func finishMeetingAnalysis(_ requestID: UUID) {
-        meetingAnalysisTasks.removeValue(forKey: requestID)
-        activeMeetingAnalysisCount = max(0, activeMeetingAnalysisCount - 1)
-        meetingHelperIsAnalyzing = activeMeetingAnalysisCount > 0
+    private func applyMeetingOperations(_ operations: [MeetingOperation]) {
+        let changed = meetingLedger.apply(operations)
+        guard !changed.isEmpty else { return }
+        meetingInsights = meetingLedger.items
+        unreadMeetingInsights += changed.count
+        highlightedMeetingInsightIDs.formUnion(changed)
+        meetingHighlightTask?.cancel()
+        meetingHighlightTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            self?.highlightedMeetingInsightIDs = []
+        }
     }
 
     private func transcribe(

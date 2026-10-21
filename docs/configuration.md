@@ -785,6 +785,22 @@ The simulator does not require a paid Apple Developer account.
 7. Select the connected iPhone and run the app.
 8. Trust the development certificate on the iPhone if requested.
 
+After completing the Apple Account, trust, and Developer Mode steps once, the
+app can also be rebuilt and installed from Terminal:
+
+```bash
+./scripts/install-ios.sh
+```
+
+The script auto-detects a single wired iPhone and the Personal Team signed into
+Xcode. If more than one is available, select them explicitly:
+
+```bash
+VOICEPROMPT_DEVELOPMENT_TEAM=<team-id> \
+VOICEPROMPT_DEVICE_ID=<device-id> \
+./scripts/install-ios.sh
+```
+
 A free Personal Team profile expires after seven days. Rebuild over the installed
 app to renew it. Do not uninstall the app when troubleshooting pending uploads,
 because uninstalling deletes its locally queued recordings.

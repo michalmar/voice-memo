@@ -233,6 +233,10 @@ private final class TestDictationTransport: DictationStreamTransport, @unchecked
     }
 }
 
+private final class TestClock {
+    var now = Date(timeIntervalSinceReferenceDate: 1_000)
+}
+
 private final class FailingRecordingCleanup: FileManager, @unchecked Sendable {
     override func removeItem(at URL: URL) throws {
         throw CocoaError(.fileWriteNoPermission)
@@ -628,8 +632,13 @@ struct CompletionSynchronizerTests {
             await h.sync.receiveImmediate(record)
         }
         let controller = transcriptionController(h, recorder: TestQuickRecorder())
+        let overlayPresentation = TranscriptionOverlayPresentation()
         let hostingView = NSHostingView(rootView: HistoryMenuView(
-            synchronizer: h.sync, transcription: controller, shortcutName: "Menu only", openSettings: {}
+            synchronizer: h.sync,
+            transcription: controller,
+            overlayPresentation: overlayPresentation,
+            shortcutName: "Menu only",
+            openSettings: {}
         ).environment(\.colorScheme, colorScheme))
         hostingView.appearance = NSAppearance(named: colorScheme == .light ? .aqua : .darkAqua)
         let window = NSPanel(
@@ -669,7 +678,11 @@ struct CompletionSynchronizerTests {
 
         window.contentView = NSView()
         let reopened = NSHostingView(rootView: HistoryMenuView(
-            synchronizer: h.sync, transcription: controller, shortcutName: "Menu only", openSettings: {}
+            synchronizer: h.sync,
+            transcription: controller,
+            overlayPresentation: overlayPresentation,
+            shortcutName: "Menu only",
+            openSettings: {}
         ).environment(\.colorScheme, colorScheme))
         reopened.appearance = hostingView.appearance
         window.contentView = reopened
@@ -854,7 +867,7 @@ struct CompletionSynchronizerTests {
 
     private func transcriptionController(
         _ h: Harness, recorder: TestQuickRecorder, fileManager: FileManager = .default,
-        streamConnector: (any DictationStreamConnecting)? = nil
+        streamConnector: (any DictationStreamConnecting)? = nil, clock: TestClock? = nil
     ) -> TranscriptionController {
         TranscriptionController(
             client: APIClient(
@@ -863,7 +876,8 @@ struct CompletionSynchronizerTests {
             ),
             synchronizer: h.sync, clipboard: h.clipboard, defaults: h.defaults,
             recorder: recorder, fileManager: fileManager,
-            streamConnector: streamConnector
+            streamConnector: streamConnector,
+            now: { clock?.now ?? Date() }
         )
     }
 
@@ -1203,32 +1217,41 @@ struct CompletionSynchronizerTests {
         #expect(body["refinement_instructions"] as? String == (refine ? "Use bullet points." : nil))
     }
 
-    @Test func meetingHelperAnalyzesConfirmedTextWithoutInterruptingLiveDictation() async throws {
+    @Test func meetingHelperKeepsMinutesWithContextWithoutInterruptingLiveDictation() async throws {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
         h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
         h.defaults.set(true, forKey: QuickTranscriptionDefaults.meetingHelper)
         HTTPStub.shared.configure([
             (200, """
-            {"items":[
-              {"kind":"decision","text":"Ship Friday."},
-              {"kind":"action_item","text":"Prepare release notes."},
-              {"kind":"open_question","text":"Who monitors rollout?"}
+            {"operations":[
+              {"op":"add","kind":"decision","text":"Ship Friday."},
+              {"op":"add","kind":"action_item","text":"Prepare release notes."},
+              {"op":"add","kind":"open_question","text":"Who monitors rollout?"}
+            ]}
+            """),
+            (200, """
+            {"operations":[
+              {"op":"update","id":"D1","text":"Ship Friday after QA."},
+              {"op":"resolve","id":"A1","status":"done","note":"Notes drafted"},
+              {"op":"resolve","id":"Q1","status":"answered","note":"Deleted items stay deleted"}
             ]}
             """),
             (201, transcript(markdown: "We decided to ship Friday.")),
         ])
         let relay = TestDictationRelay(transcript: "We decided to ship Friday.")
         let recorder = TestQuickRecorder(failsToStop: false)
-        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay)
+        let clock = TestClock()
+        let controller = transcriptionController(h, recorder: recorder, streamConnector: relay, clock: clock)
 
         await controller.startListening()
         await recorder.capture(seconds: 31)
-        try await waitUntil { controller.meetingInsights.count == 3 }
+        try await waitUntil { controller.meetingInsights.count == 3 && !controller.meetingHelperIsAnalyzing }
 
         #expect(controller.captureState == .listening)
-        #expect(controller.meetingInsights.map(\.kind) == [.decision, .actionItem, .openQuestion])
+        #expect(controller.meetingInsights.map(\.id) == ["D1", "A1", "Q1"])
         #expect(controller.unreadMeetingInsights == 3)
+        #expect(controller.highlightedMeetingInsightIDs == ["D1", "A1", "Q1"])
         #expect(controller.meetingHelperError == nil)
         controller.copyMeetingInsightsAsMarkdown()
         #expect(h.clipboard.values == [
@@ -1237,23 +1260,53 @@ struct CompletionSynchronizerTests {
             - Ship Friday.
 
             ## Action items
-            - Prepare release notes.
+            - [ ] Prepare release notes.
 
             ## Open questions
             - Who monitors rollout?
             """
         ])
-        let deletedID = try #require(controller.meetingInsights.first {
-            $0.kind == .openQuestion
-        }?.id)
-        controller.deleteMeetingInsight(id: deletedID)
-        #expect(controller.meetingInsights.map(\.kind) == [.decision, .actionItem])
+        controller.deleteMeetingInsight(id: "Q1")
+        controller.markMeetingInsightsSeen()
+        #expect(controller.meetingInsights.map(\.id) == ["D1", "A1"])
+
+        clock.now += 30
+        await recorder.capture(seconds: 31)
+        try await waitUntil { controller.meetingInsights.first?.text == "Ship Friday after QA." }
+
+        #expect(controller.meetingInsights == [
+            MeetingInsight(id: "D1", kind: .decision, text: "Ship Friday after QA."),
+            MeetingInsight(
+                id: "A1", kind: .actionItem, status: .done, text: "Prepare release notes.", note: "Notes drafted"
+            ),
+        ])
+        #expect(controller.unreadMeetingInsights == 2)
         await controller.stopListening()
         try await waitForTranscription(controller)
 
         let requests = HTTPStub.shared.recordedRequests
-        #expect(requests.first?.url?.path == "/v1/meeting/analyze")
-        #expect(requests.last?.url?.path == "/v1/dictation/transcripts")
+        #expect(requests.map { $0.url?.path } == [
+            "/v1/meeting/analyze", "/v1/meeting/analyze", "/v1/dictation/transcripts",
+        ])
+        let first = try #require(
+            JSONSerialization.jsonObject(with: HTTPStub.shared.recordedRequestBodies[0]) as? [String: Any]
+        )
+        #expect(first["transcript"] as? String == "")
+        #expect(first["new_transcript"] as? String == "We decided to ship Friday.")
+        #expect((first["items"] as? [Any])?.isEmpty == true)
+        let second = try #require(
+            JSONSerialization.jsonObject(with: HTTPStub.shared.recordedRequestBodies[1]) as? [String: Any]
+        )
+        #expect(second["digest"] as? String == "")
+        #expect(second["expired_transcript"] as? String == "")
+        #expect(second["transcript"] as? String == "We decided to ship Friday.")
+        #expect(second["new_transcript"] as? String == "We decided to ship Friday.")
+        #expect(second["dismissed"] as? [String] == ["Who monitors rollout?"])
+        let items = try #require(second["items"] as? [[String: String]])
+        #expect(items == [
+            ["id": "D1", "kind": "decision", "status": "open", "text": "Ship Friday."],
+            ["id": "A1", "kind": "action_item", "status": "open", "text": "Prepare release notes."],
+        ])
         #expect(h.clipboard.values.last == "We decided to ship Friday.")
     }
 

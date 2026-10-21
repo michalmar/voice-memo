@@ -34,6 +34,27 @@ struct TranscriptionOverlayTests {
         #expect(!presentation.isMinimized)
     }
 
+    @Test func recordingsCanHideToTheMenuBarAndErrorsRestoreTheHUD() {
+        let presentation = TranscriptionOverlayPresentation()
+        presentation.update(captureState: .listening, hasError: false)
+        presentation.setHidden(true)
+        #expect(presentation.isHidden)
+        #expect(presentation.isMinimized)
+
+        presentation.setHidden(false)
+        #expect(!presentation.isHidden)
+        #expect(presentation.isMinimized)
+
+        presentation.setHidden(true)
+        presentation.update(captureState: .listening, hasError: true)
+        #expect(!presentation.isHidden)
+        #expect(!presentation.isMinimized)
+
+        presentation.update(captureState: .idle, hasError: false)
+        presentation.setHidden(true)
+        #expect(!presentation.isHidden)
+    }
+
     @Test func resizingPreservesTopCenterAndRestoresOriginalSize() {
         let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
         let original = NSRect(origin: NSPoint(x: 505, y: 720), size: TranscriptionOverlayLayout.expandedSize)

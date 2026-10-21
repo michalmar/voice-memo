@@ -12,8 +12,14 @@ from azure.core.credentials_async import AsyncTokenCredential
 from pydantic import ValidationError
 
 from voiceprompt.config import Settings
-from voiceprompt.models import SessionComplete, SessionCreate, SessionStatus
-from voiceprompt.processing import FoundryClient, Processor
+from voiceprompt.models import MeetingAnalysisCreate, SessionComplete, SessionCreate, SessionStatus
+from voiceprompt.processing import (
+    MEETING_ANALYSIS_PROMPT,
+    FoundryClient,
+    Processor,
+    meeting_analysis_prompt,
+    parse_meeting_analysis,
+)
 from voiceprompt.repository import MemoryRepository
 from voiceprompt.service import SessionService
 from voiceprompt.stitching import stitch_segments
@@ -195,7 +201,7 @@ async def test_foundry_meeting_summary_uses_sol_and_requested_prompt(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_foundry_meeting_analysis_uses_luna_and_strict_chunk_prompt(monkeypatch):
+async def test_foundry_meeting_analysis_sends_window_and_minutes_to_luna(monkeypatch):
     settings = Settings(
         environment="test", foundry_endpoint="https://example.openai.azure.com/",
     )
@@ -205,27 +211,61 @@ async def test_foundry_meeting_analysis_uses_luna_and_strict_chunk_prompt(monkey
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/openai/deployments/gpt-5.6-luna/chat/completions"
         payload = json.loads(request.content)
-        assert "never repeat an item supported only by OVERLAP CONTEXT" in payload["messages"][0]["content"]
+        assert "temperature" not in payload
+        assert payload["messages"][0] == {"role": "system", "content": MEETING_ANALYSIS_PROMPT}
         assert payload["messages"][1]["content"] == (
-            "OVERLAP CONTEXT:\nWe discussed timing.\n\n"
-            "NEW TRANSCRIPT:\nWe decided to ship Friday. Who owns monitoring?"
+            "EARLIER SUMMARY:\nScope was agreed.\n\n"
+            "EXPIRED TRANSCRIPT:\nWe opened with scope.\n\n"
+            "TRANSCRIPT WINDOW:\nWho owns monitoring?\n\n"
+            "CURRENT ITEMS:\n"
+            '{"id": "Q1", "kind": "open_question", "status": "open", "text": "Who owns monitoring?"}\n\n'
+            'DISMISSED ITEMS:\n"Order pizza."\n\n'
+            "NEW TRANSCRIPT:\nPetr owns monitoring. We ship Friday."
         )
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
-            "items": [
-                {"kind": "decision", "text": "Ship Friday."},
-                {"kind": "open_question", "text": "Who owns monitoring?"},
-            ]
-        })}}]})
+        content = "```json\n" + json.dumps({
+            "operations": [
+                {"op": "resolve", "id": "Q1", "status": "answered", "note": "Petr"},
+                {"op": "add", "kind": "decision", "text": "Ship Friday."},
+                {"op": "add", "kind": "summary", "text": "Unsupported kind."},
+                {"op": "delete", "id": "Q1"},
+                "not an operation",
+            ],
+            "digest": " The team agreed the scope. ",
+        }) + "\n```"
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr("voiceprompt.processing.httpx.AsyncClient", lambda **kwargs: http_client)
 
-    result = await FoundryClient(settings, credential).analyze_meeting(
-        "We discussed timing.", "We decided to ship Friday. Who owns monitoring?"
+    result = await FoundryClient(settings, credential).analyze_meeting(MeetingAnalysisCreate(
+        digest="Scope was agreed.",
+        expired_transcript="We opened with scope.",
+        transcript="Who owns monitoring?",
+        new_transcript="Petr owns monitoring. We ship Friday.",
+        items=[{"id": "Q1", "kind": "open_question", "text": "Who owns monitoring?"}],
+        dismissed=["Order pizza."],
+    ))
+
+    assert [operation.op for operation in result.operations] == ["resolve", "add"]
+    assert result.digest == "The team agreed the scope."
+
+
+def test_meeting_analysis_prompt_marks_empty_sections_and_omits_absent_expiry():
+    prompt = meeting_analysis_prompt(MeetingAnalysisCreate(new_transcript="Hello"))
+    assert prompt == (
+        "EARLIER SUMMARY:\n(none)\n\nTRANSCRIPT WINDOW:\n(none)\n\nCURRENT ITEMS:\n(none)\n\n"
+        "DISMISSED ITEMS:\n(none)\n\nNEW TRANSCRIPT:\nHello"
     )
 
-    assert [item.kind for item in result.items] == ["decision", "open_question"]
-    assert [item.text for item in result.items] == ["Ship Friday.", "Who owns monitoring?"]
+
+@pytest.mark.parametrize("content", ["not json", "[]", '"text"'])
+def test_meeting_analysis_parser_rejects_non_object_output(content):
+    with pytest.raises(ValueError):
+        parse_meeting_analysis(content)
+
+
+def test_meeting_analysis_parser_tolerates_missing_operations():
+    assert parse_meeting_analysis('{"digest": 3}').model_dump() == {"operations": [], "digest": None}
 
 
 @pytest.mark.asyncio

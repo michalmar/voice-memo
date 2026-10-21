@@ -6,6 +6,7 @@ struct VoicePromptMacApp: App {
     @StateObject private var synchronizer: CompletionSynchronizer
     @StateObject private var transcription: TranscriptionController
     @StateObject private var shortcut: GlobalShortcutManager
+    @StateObject private var overlayPresentation: TranscriptionOverlayPresentation
     @StateObject private var settingsWindow = SettingsWindowController()
     private let overlay: TranscriptionOverlayController
 
@@ -46,7 +47,13 @@ struct VoicePromptMacApp: App {
         _synchronizer = StateObject(wrappedValue: sync)
         _transcription = StateObject(wrappedValue: transcription)
         _shortcut = StateObject(wrappedValue: shortcut)
-        let overlay = TranscriptionOverlayController(controller: transcription, shortcut: shortcut)
+        let overlayPresentation = TranscriptionOverlayPresentation()
+        _overlayPresentation = StateObject(wrappedValue: overlayPresentation)
+        let overlay = TranscriptionOverlayController(
+            controller: transcription,
+            shortcut: shortcut,
+            presentation: overlayPresentation
+        )
         self.overlay = overlay
         Task { await sync.start() }
     }
@@ -56,6 +63,7 @@ struct VoicePromptMacApp: App {
             HistoryMenuView(
                 synchronizer: synchronizer,
                 transcription: transcription,
+                overlayPresentation: overlayPresentation,
                 shortcutName: shortcut.isEnabled ? shortcut.shortcut.displayName : "Menu only"
             ) {
                 settingsWindow.show(

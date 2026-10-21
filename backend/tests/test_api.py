@@ -45,14 +45,19 @@ def test_health_and_openapi_contract():
     assert "/v1/transcripts/{transcript_id}/summarize" in schema["paths"]
 
 
-def test_meeting_analysis_returns_typed_luna_items():
+def test_meeting_analysis_reconciles_luna_operations_with_client_minutes():
     analyzer = AsyncMock()
     analyzer.analyze_meeting.return_value = {
-        "items": [
-            {"kind": "decision", "text": "Ship on Friday."},
-            {"kind": "action_item", "text": "Marta will prepare the release notes."},
-            {"kind": "open_question", "text": "Who will monitor the rollout?"},
-        ]
+        "operations": [
+            {"op": "add", "kind": "decision", "text": "Ship on Friday."},
+            {"op": "add", "kind": "action_item", "text": "Prepare  release NOTES."},
+            {"op": "add", "kind": "open_question", "text": "Use the old dashboard?"},
+            {"op": "update", "id": "A1", "text": "Marta prepares release notes by Thursday."},
+            {"op": "resolve", "id": "Q1", "status": "answered", "note": "Petr monitors it."},
+            {"op": "resolve", "id": "Q9", "status": "answered"},
+            {"op": "update", "id": "D7", "text": "Unknown."},
+        ],
+        "digest": "Ignored without expired transcript.",
     }
     client = TestClient(create_app(
         MemoryRepository(),
@@ -63,30 +68,71 @@ def test_meeting_analysis_returns_typed_luna_items():
     response = client.post(
         "/v1/meeting/analyze",
         headers={"Authorization": "Bearer " + "dev:test-owner"},
-        json={"context": "Earlier discussion.", "text": "New confirmed transcript."},
+        json={
+            "digest": "Kickoff covered scope.",
+            "transcript": "We discussed  the release.",
+            "new_transcript": " We decided to ship Friday. ",
+            "items": [
+                {"id": "A1", "kind": "action_item", "text": "Prepare release notes."},
+                {"id": "Q1", "kind": "open_question", "status": "open", "text": "Who monitors rollout?"},
+            ],
+            "dismissed": ["Use the old dashboard?"],
+        },
     )
 
     assert response.status_code == 200
-    assert response.json()["items"][0] == {"kind": "decision", "text": "Ship on Friday."}
-    analyzer.analyze_meeting.assert_awaited_once_with(
-        "Earlier discussion.", "New confirmed transcript."
+    assert response.json() == {
+        "operations": [
+            {"op": "add", "kind": "decision", "text": "Ship on Friday."},
+            {"op": "update", "id": "A1", "text": "Marta prepares release notes by Thursday."},
+            {"op": "resolve", "id": "Q1", "status": "answered", "note": "Petr monitors it."},
+        ],
+        "digest": None,
+    }
+    request = analyzer.analyze_meeting.await_args.args[0]
+    assert request.transcript == "We discussed the release."
+    assert request.new_transcript == "We decided to ship Friday."
+    assert [item.id for item in request.items] == ["A1", "Q1"]
+
+
+def test_meeting_analysis_returns_digest_only_when_transcript_expired():
+    analyzer = AsyncMock()
+    analyzer.analyze_meeting.return_value = {"operations": [], "digest": " Scope and budget were agreed. "}
+    client = TestClient(create_app(
+        MemoryRepository(),
+        Settings(environment="test", allow_development_auth=True),
+        meeting_analysis_client=analyzer,
+    ))
+
+    response = client.post(
+        "/v1/meeting/analyze",
+        headers={"Authorization": "Bearer " + "dev:test-owner"},
+        json={"expired_transcript": "Budget discussion.", "new_transcript": "Next topic."},
     )
 
+    assert response.status_code == 200
+    assert response.json() == {"operations": [], "digest": "Scope and budget were agreed."}
 
-def test_meeting_analysis_rejects_blank_or_oversized_chunks():
+
+def test_meeting_analysis_rejects_invalid_meeting_state():
     client = TestClient(create_app(
         MemoryRepository(),
         Settings(environment="test", allow_development_auth=True),
         meeting_analysis_client=AsyncMock(),
     ))
     headers = {"Authorization": "Bearer " + "dev:test-owner"}
+    item = {"id": "Q1", "kind": "open_question", "text": "Who?"}
 
-    assert client.post(
-        "/v1/meeting/analyze", headers=headers, json={"context": "", "text": "   "}
-    ).status_code == 422
-    assert client.post(
-        "/v1/meeting/analyze", headers=headers, json={"context": "x" * 4_001, "text": "Meeting"}
-    ).status_code == 422
+    for body in [
+        {"new_transcript": "   "},
+        {"new_transcript": "x" * 16_001},
+        {"transcript": "x" * 32_001, "new_transcript": "Meeting"},
+        {"digest": "x" * 4_001, "new_transcript": "Meeting"},
+        {"new_transcript": "Meeting", "items": [item, item]},
+        {"new_transcript": "Meeting", "items": [{**item, "id": "Q 1"}]},
+        {"new_transcript": "Meeting", "items": [{**item, "status": "closed"}]},
+    ]:
+        assert client.post("/v1/meeting/analyze", headers=headers, json=body).status_code == 422
 
 
 def test_development_auth_is_explicit():

@@ -657,44 +657,13 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
-      "MeetingAnalysis": {
+      "MeetingAddOperation": {
         "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/MeetingInsight"
-            },
-            "type": "array",
-            "maxItems": 24,
-            "title": "Items"
-          }
-        },
-        "type": "object",
-        "title": "MeetingAnalysis"
-      },
-      "MeetingAnalysisCreate": {
-        "properties": {
-          "context": {
+          "op": {
             "type": "string",
-            "maxLength": 4000,
-            "title": "Context",
-            "default": ""
+            "const": "add",
+            "title": "Op"
           },
-          "text": {
-            "type": "string",
-            "maxLength": 12000,
-            "minLength": 1,
-            "title": "Text"
-          }
-        },
-        "type": "object",
-        "required": [
-          "text"
-        ],
-        "title": "MeetingAnalysisCreate",
-        "description": "A newly confirmed transcript span plus a small overlapping context window."
-      },
-      "MeetingInsight": {
-        "properties": {
           "kind": {
             "type": "string",
             "enum": [
@@ -713,10 +682,232 @@
         },
         "type": "object",
         "required": [
+          "op",
           "kind",
           "text"
         ],
-        "title": "MeetingInsight"
+        "title": "MeetingAddOperation"
+      },
+      "MeetingAnalysis": {
+        "properties": {
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MeetingAddOperation"
+                },
+                {
+                  "$ref": "#/components/schemas/MeetingUpdateOperation"
+                },
+                {
+                  "$ref": "#/components/schemas/MeetingResolveOperation"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "add": "#/components/schemas/MeetingAddOperation",
+                  "resolve": "#/components/schemas/MeetingResolveOperation",
+                  "update": "#/components/schemas/MeetingUpdateOperation"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 40,
+            "title": "Operations"
+          },
+          "digest": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Digest"
+          }
+        },
+        "type": "object",
+        "title": "MeetingAnalysis",
+        "description": "Changes to apply to the client's meeting minutes, plus a refreshed digest when one was requested."
+      },
+      "MeetingAnalysisCreate": {
+        "properties": {
+          "digest": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Digest",
+            "default": ""
+          },
+          "expired_transcript": {
+            "type": "string",
+            "maxLength": 32000,
+            "title": "Expired Transcript",
+            "default": ""
+          },
+          "transcript": {
+            "type": "string",
+            "maxLength": 32000,
+            "title": "Transcript",
+            "default": ""
+          },
+          "new_transcript": {
+            "type": "string",
+            "maxLength": 16000,
+            "minLength": 1,
+            "title": "New Transcript"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MeetingItem"
+            },
+            "type": "array",
+            "maxItems": 150,
+            "title": "Items"
+          },
+          "dismissed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "title": "Dismissed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "new_transcript"
+        ],
+        "title": "MeetingAnalysisCreate",
+        "description": "The client-held meeting state: a recent transcript window, new speech, and the current minutes."
+      },
+      "MeetingItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,16}$",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "decision",
+              "action_item",
+              "open_question"
+            ],
+            "title": "Kind"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "answered",
+              "done",
+              "superseded"
+            ],
+            "title": "Status",
+            "default": "open"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "text"
+        ],
+        "title": "MeetingItem",
+        "description": "One entry of the meeting minutes the client keeps across analyses."
+      },
+      "MeetingResolveOperation": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "resolve",
+            "title": "Op"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 16,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "answered",
+              "done",
+              "superseded"
+            ],
+            "title": "Status"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "required": [
+          "op",
+          "id",
+          "status"
+        ],
+        "title": "MeetingResolveOperation"
+      },
+      "MeetingUpdateOperation": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "update",
+            "title": "Op"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 16,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "type": "object",
+        "required": [
+          "op",
+          "id",
+          "text"
+        ],
+        "title": "MeetingUpdateOperation"
       },
       "PubSubToken": {
         "properties": {

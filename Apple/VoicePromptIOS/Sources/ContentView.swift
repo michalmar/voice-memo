@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var model: RecordingViewModel
     @AppStorage("installationTimestamp") private var installationTimestamp = 0.0
+    @AppStorage("installationBuildIdentity") private var installationBuildIdentity = ""
     @GestureState private var pressing = false
     @State private var holdingToTalk = false
 
@@ -15,9 +16,13 @@ struct ContentView: View {
                 .tabItem { Label("History", systemImage: "clock") }
         }
         .task {
-            if installationTimestamp == 0 {
-                installationTimestamp = Date().timeIntervalSince1970
-            }
+            let state = AppInstallationInfo.refreshedState(
+                timestamp: installationTimestamp,
+                buildIdentity: installationBuildIdentity,
+                currentBuildIdentity: AppInstallationInfo.currentBuildIdentity()
+            )
+            installationTimestamp = state.timestamp
+            installationBuildIdentity = state.buildIdentity
         }
         .task { await model.prepare() }
         .task(id: model.processingSessionID) { await model.monitorProcessing() }

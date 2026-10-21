@@ -3,6 +3,7 @@ import SwiftUI
 struct HistoryMenuView: View {
     @ObservedObject var synchronizer: CompletionSynchronizer
     @ObservedObject var transcription: TranscriptionController
+    @ObservedObject var overlayPresentation: TranscriptionOverlayPresentation
     let shortcutName: String
     let openSettings: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -40,6 +41,19 @@ struct HistoryMenuView: View {
             .buttonStyle(.plain)
             .disabled(transcription.captureState != .idle)
             .padding(.vertical, 4)
+            if transcription.captureState == .listening {
+                Button {
+                    overlayPresentation.setHidden(!overlayPresentation.isHidden)
+                    dismiss()
+                } label: {
+                    Label(
+                        overlayPresentation.isHidden ? "Show Recording HUD" : "Hide Recording HUD",
+                        systemImage: overlayPresentation.isHidden ? "rectangle.on.rectangle" : "menubar.rectangle"
+                    )
+                }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .accessibilityIdentifier("toggle-recording-hud-visibility")
+            }
             Divider()
             Text("Last 48 Hours").font(.subheadline).foregroundStyle(.secondary)
             ScrollView {

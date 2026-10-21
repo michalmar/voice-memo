@@ -85,38 +85,63 @@ struct UploadTests {
         }
     }
 
-    @Test func analyzeMeetingPostsOverlappingChunkAndDecodesTypedItems() async throws {
+    @Test func analyzeMeetingPostsMeetingStateAndDecodesOperations() async throws {
         HTTPStub.shared.configure([(
             200,
             """
-            {"items":[
-              {"kind":"decision","text":"Ship Friday."},
-              {"kind":"action_item","text":"Prepare release notes."},
-              {"kind":"open_question","text":"Who monitors rollout?"}
-            ]}
+            {"operations":[
+              {"op":"add","kind":"decision","text":"Ship Friday."},
+              {"op":"update","id":"A1","text":"Marta prepares release notes."},
+              {"op":"resolve","id":"Q1","status":"answered","note":"Petr monitors it."},
+              {"op":"resolve","id":"A2","status":"done"}
+            ],"digest":"Scope was agreed."}
             """
         )])
 
-        let result = try await client().analyzeMeeting(
-            context: "Earlier launch discussion.",
-            text: "We decided to ship Friday."
-        )
+        let result = try await client().analyzeMeeting(MeetingAnalysisRequest(
+            digest: "Kickoff.",
+            expiredTranscript: "We opened with scope.",
+            transcript: "Who monitors rollout?",
+            newTranscript: "We decided to ship Friday.",
+            items: [
+                MeetingInsight(id: "A1", kind: .actionItem, text: "Prepare release notes."),
+                MeetingInsight(id: "Q1", kind: .openQuestion, status: .open, text: "Who monitors rollout?"),
+                MeetingInsight(id: "A2", kind: .actionItem, status: .done, text: "Book room.", note: "Booked"),
+            ],
+            dismissed: ["Order pizza."]
+        ))
 
-        #expect(result.items.map(\.kind) == [.decision, .actionItem, .openQuestion])
-        #expect(result.items.map(\.text) == [
-            "Ship Friday.", "Prepare release notes.", "Who monitors rollout?"
-        ])
+        #expect(result == MeetingAnalysis(operations: [
+            .add(kind: .decision, text: "Ship Friday."),
+            .update(id: "A1", text: "Marta prepares release notes."),
+            .resolve(id: "Q1", status: .answered, note: "Petr monitors it."),
+            .resolve(id: "A2", status: .done, note: nil),
+        ], digest: "Scope was agreed."))
         let request = try #require(HTTPStub.shared.recordedRequests.first)
         #expect(request.httpMethod == "POST")
         #expect(request.url?.path == "/v1/meeting/analyze")
         #expect(request.timeoutInterval == 60)
         let body = try #require(
-            JSONSerialization.jsonObject(with: HTTPStub.shared.recordedRequestBodies[0]) as? [String: String]
+            JSONSerialization.jsonObject(with: HTTPStub.shared.recordedRequestBodies[0]) as? [String: Any]
         )
-        #expect(body == [
-            "context": "Earlier launch discussion.",
-            "text": "We decided to ship Friday.",
+        #expect(body["digest"] as? String == "Kickoff.")
+        #expect(body["expired_transcript"] as? String == "We opened with scope.")
+        #expect(body["transcript"] as? String == "Who monitors rollout?")
+        #expect(body["new_transcript"] as? String == "We decided to ship Friday.")
+        #expect(body["dismissed"] as? [String] == ["Order pizza."])
+        let items = try #require(body["items"] as? [[String: String]])
+        #expect(items == [
+            ["id": "A1", "kind": "action_item", "status": "open", "text": "Prepare release notes."],
+            ["id": "Q1", "kind": "open_question", "status": "open", "text": "Who monitors rollout?"],
+            ["id": "A2", "kind": "action_item", "status": "done", "text": "Book room.", "note": "Booked"],
         ])
+    }
+
+    @Test func analyzeMeetingRejectsUnknownOperation() async throws {
+        HTTPStub.shared.configure([(200, "{\"operations\":[{\"op\":\"delete\",\"id\":\"Q1\"}]}")])
+        await #expect(throws: DecodingError.self) {
+            try await client().analyzeMeeting(MeetingAnalysisRequest(newTranscript: "Hello"))
+        }
     }
 
     @Test func legacyTranscriptWithoutKindRemainsARegularTranscript() throws {

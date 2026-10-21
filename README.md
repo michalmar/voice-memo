@@ -73,24 +73,29 @@ full transcript as it scrolls. Stop saves the confirmed live text with
 uploading the audio. If live dictation is off, unavailable, or refused, or the live
 transcript is incomplete or empty, Stop uploads the local recording as before.
 
-When **Meeting helper** is enabled, stable confirmed text is divided at sentence
-boundaries or roughly every 15 seconds. Each request includes a bounded overlapping
-context window and is sent independently of the live audio stream to
-`POST /v1/meeting/analyze`. Luna returns only newly introduced decisions, action
-items, and open questions. The expanded HUD groups the items into a scrollable area;
-the minimized HUD shows a badge when new items arrive. The helper header can copy all
-detected items to the clipboard as grouped Markdown, and each row has an immediate
-delete action. Analysis failures stay inline in the helper section and never interrupt
-streaming transcription. Meeting-analysis chunks and results are not persisted by the API.
+When **Meeting helper** is enabled, the Mac keeps running meeting minutes: every
+decision, action item, and open question has a stable ID (`D1`, `A1`, `Q1`) and a
+status. After a finished sentence (at most every 10 seconds) or about 20 seconds of
+unpunctuated speech, it sends `POST /v1/meeting/analyze` the newly confirmed text,
+the last 15 minutes of transcript, a Luna-written summary of anything older, the
+current items, and items you deleted. Luna answers with operations: add an item,
+refine one, or resolve one as answered, done, or superseded. Analyses run one at a time
+and independently of the live audio stream, so each sees the minutes the previous one
+produced. The expanded HUD groups items into a scrollable area, lists open items first,
+and briefly highlights new or changed rows; the minimized HUD shows a badge when items
+change. The helper header copies the minutes to the clipboard as grouped Markdown, with
+action items as checkboxes, and each row has an immediate delete action; deleted items
+are not suggested again. Analysis failures stay inline in the helper section and never
+interrupt streaming transcription. The API does not persist meeting text or items.
 
 ```mermaid
 flowchart LR
     Start["Configured shortcut<br/>or menu action"] --> Record["Record M4A locally"]
     Record -.->|"Live transcription on"| Live["WebSocket relay to<br/>MAI-Transcribe-2-Streaming"]
     Live -.-> Words["Live words in HUD"]
-    Words -.->|"Meeting helper on"| Analyze["Overlapping confirmed-text chunks<br/>POST /v1/meeting/analyze"]
+    Words -.->|"Meeting helper on"| Analyze["New text + 15-min window + summary + items<br/>POST /v1/meeting/analyze"]
     Analyze -.-> HelperLuna["GPT-5.6 Luna"]
-    HelperLuna -.-> Insights["Decisions, actions, questions<br/>in scrollable HUD"]
+    HelperLuna -.-> Insights["Add, refine, or resolve<br/>decisions, actions, questions"]
     Record --> Stop{"Stop or cancel?"}
     Stop -->|Cancel| Delete["Delete local audio"]
     Stop -->|Stop| Complete{"Complete live<br/>transcript?"}

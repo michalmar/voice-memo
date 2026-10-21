@@ -149,11 +149,11 @@ public actor APIClient {
         )
     }
 
-    public func analyzeMeeting(context: String, text: String) async throws -> MeetingAnalysis {
+    public func analyzeMeeting(_ request: MeetingAnalysisRequest) async throws -> MeetingAnalysis {
         try await send(
             path: "v1/meeting/analyze",
             method: "POST",
-            body: encoder.encode(MeetingAnalysisRequest(context: context, text: text)),
+            body: encoder.encode(request),
             timeoutInterval: 60
         )
     }

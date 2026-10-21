@@ -33,16 +33,36 @@ the non-activating HUD is visible, so the panel sets
 `allowsToolTipsWhenApplicationIsInactive`; otherwise AppKit suppresses its hover text.
 
 Meeting helper is off by default and requires confirmed live-transcription text.
-The Mac chunker submits newly confirmed text after a sentence boundary with a
-five-second minimum cadence, after about 15 seconds without punctuation, or when the
-recording stops. Up to 320 preceding characters are sent separately as overlap
-context. `POST /v1/meeting/analyze` invokes the existing Luna deployment with a
-strict JSON prompt that extracts only decisions, action items, and open questions
-introduced in the new span. Requests run in independent tasks, so model latency or
-failure cannot backpressure PCM streaming. Exact duplicate insights are removed on
-the Mac; the expanded HUD groups rows by type in a bounded scroll view, and the
-minimized HUD shows an unread count. The endpoint is authenticated but stateless:
-it does not write chunks or insights to transcript storage.
+The Mac owns the meeting state, so the endpoint stays stateless. A ledger holds the
+minutes: decisions, action items, and open questions with stable per-kind IDs (`D1`,
+`A1`, `Q1`, never reused) and a status (`open`, `answered`, `done`, `superseded`) with
+an optional note. A rolling window stamps confirmed text with its arrival time.
+An analysis becomes due after a finished sentence of at least 20 characters, but no
+sooner than 10 seconds after the previous one, or once the oldest unanalyzed text has
+waited 20 seconds, or when the recording stops. Each request carries:
+
+- `new_transcript`: confirmed text not analyzed yet, up to 12,000 characters.
+- `transcript`: the analyzed text from the last 15 minutes, up to 24,000 characters,
+  trimmed in two-minute or 4,000-character steps so consecutive prompts share a prefix.
+- `expired_transcript` and `digest`: text that left the window, plus Luna's running
+  summary of the earlier meeting.
+- `items`: the ledger, up to 120 items with resolved items dropped first.
+- `dismissed`: up to 40 texts of items the user deleted.
+
+`POST /v1/meeting/analyze` asks the existing Luna deployment for JSON operations:
+`add` an item introduced in the new text, `update` an item's wording when the new text
+refines it, or `resolve` one as answered, done, or superseded with a short note. When
+expired text is present, Luna also returns a digest that folds it into the summary.
+The backend drops operations for unknown IDs, adds that duplicate current or dismissed
+items, and a digest that no expired text required. Only one analysis runs at a time,
+so each sees the minutes the previous one produced. A failed analysis leaves its text
+pending, so the next analysis covers it. Analyses run in tasks separate from audio
+streaming, so model latency or failure cannot backpressure PCM streaming. The Mac
+applies operations idempotently. The expanded HUD groups rows by type in a bounded
+scroll view, with open items first and changed rows highlighted for five seconds; the
+minimized HUD shows an unread count. The header copies the minutes as Markdown, and
+deleting a row adds its text to `dismissed`. The endpoint is authenticated but does
+not write transcript text or items to storage.
 
 Mac users can also save up to 4,000 characters of optional refinement instructions
 in Settings. Non-empty instructions are sent beside the audio as multipart form

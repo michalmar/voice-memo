@@ -21,6 +21,7 @@ from .models import (
     SessionView,
     Transcript,
     TranscriptList,
+    reconcile_meeting_analysis,
 )
 from .repository import MemoryRepository, Repository
 from .processing import (
@@ -200,7 +201,8 @@ def create_app(
         principal: Principal = Depends(current_principal),
     ):
         del principal
-        return await app.state.meeting_analysis_client.analyze_meeting(body.context, body.text)
+        analysis = await app.state.meeting_analysis_client.analyze_meeting(body)
+        return reconcile_meeting_analysis(body, MeetingAnalysis.model_validate(analysis))
 
     @app.websocket("/v1/dictation/stream")
     async def dictation_stream(websocket: WebSocket) -> None:

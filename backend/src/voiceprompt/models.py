@@ -1,9 +1,10 @@
+import unicodedata
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 
 class SessionStatus(StrEnum):
@@ -48,40 +49,123 @@ class DictationTranscriptCreate(BaseModel):
         return (value or "").strip() or None
 
 
+MeetingItemKind = Literal["decision", "action_item", "open_question"]
+MeetingResolution = Literal["answered", "done", "superseded"]
+
+
+def _required_text(value: str) -> str:
+    normalized = " ".join(value.split())
+    if not normalized:
+        raise ValueError("Meeting text must not be blank")
+    return normalized
+
+
+def _optional_text(value: str | None) -> str | None:
+    return " ".join((value or "").split()) or None
+
+
+MeetingText = Annotated[str, Field(min_length=1, max_length=1_000), AfterValidator(_required_text)]
+MeetingNote = Annotated[str | None, Field(max_length=500), AfterValidator(_optional_text)]
+
+
+def meeting_text_key(value: str) -> str:
+    """Case-, accent-, and whitespace-insensitive key used to detect duplicate meeting items."""
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    return " ".join("".join(char for char in decomposed if not unicodedata.combining(char)).split())
+
+
+class MeetingItem(BaseModel):
+    """One entry of the meeting minutes the client keeps across analyses."""
+
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,16}$")
+    kind: MeetingItemKind
+    status: Literal["open", "answered", "done", "superseded"] = "open"
+    text: MeetingText
+    note: MeetingNote = None
+
+
 class MeetingAnalysisCreate(BaseModel):
-    """A newly confirmed transcript span plus a small overlapping context window."""
+    """The client-held meeting state: a recent transcript window, new speech, and the current minutes."""
 
-    context: str = Field(default="", max_length=4_000)
-    text: str = Field(min_length=1, max_length=12_000)
+    digest: str = Field(default="", max_length=4_000)
+    expired_transcript: str = Field(default="", max_length=32_000)
+    transcript: str = Field(default="", max_length=32_000)
+    new_transcript: Annotated[str, Field(min_length=1, max_length=16_000), AfterValidator(_required_text)]
+    items: list[MeetingItem] = Field(default_factory=list, max_length=150)
+    dismissed: list[str] = Field(default_factory=list, max_length=50)
 
-    @field_validator("context", "text")
+    @field_validator("digest")
     @classmethod
-    def normalize_analysis_text(cls, value: str) -> str:
+    def strip_digest(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("expired_transcript", "transcript")
+    @classmethod
+    def normalize_transcript(cls, value: str) -> str:
         return " ".join(value.split())
 
-    @field_validator("text")
+    @field_validator("dismissed")
     @classmethod
-    def analysis_text_is_not_blank(cls, value: str) -> str:
-        if not value:
-            raise ValueError("Meeting analysis text must not be blank")
-        return value
+    def normalize_dismissed(cls, value: list[str]) -> list[str]:
+        normalized = [" ".join(text.split())[:1_000] for text in value]
+        return [text for text in normalized if text]
+
+    @model_validator(mode="after")
+    def item_ids_are_unique(self) -> "MeetingAnalysisCreate":
+        if len({item.id for item in self.items}) != len(self.items):
+            raise ValueError("Meeting item ids must be unique")
+        return self
 
 
-class MeetingInsight(BaseModel):
-    kind: Literal["decision", "action_item", "open_question"]
-    text: str = Field(min_length=1, max_length=1_000)
+class MeetingAddOperation(BaseModel):
+    op: Literal["add"]
+    kind: MeetingItemKind
+    text: MeetingText
 
-    @field_validator("text")
-    @classmethod
-    def normalize_insight_text(cls, value: str) -> str:
-        normalized = " ".join(value.split())
-        if not normalized:
-            raise ValueError("Meeting insight text must not be blank")
-        return normalized
+
+class MeetingUpdateOperation(BaseModel):
+    op: Literal["update"]
+    id: str = Field(min_length=1, max_length=16)
+    text: MeetingText
+
+
+class MeetingResolveOperation(BaseModel):
+    op: Literal["resolve"]
+    id: str = Field(min_length=1, max_length=16)
+    status: MeetingResolution
+    note: MeetingNote = None
+
+
+MeetingOperation = Annotated[
+    MeetingAddOperation | MeetingUpdateOperation | MeetingResolveOperation,
+    Field(discriminator="op"),
+]
 
 
 class MeetingAnalysis(BaseModel):
-    items: list[MeetingInsight] = Field(default_factory=list, max_length=24)
+    """Changes to apply to the client's meeting minutes, plus a refreshed digest when one was requested."""
+
+    operations: list[MeetingOperation] = Field(default_factory=list, max_length=40)
+    digest: str | None = Field(default=None, max_length=4_000)
+
+
+def reconcile_meeting_analysis(request: MeetingAnalysisCreate, analysis: MeetingAnalysis) -> MeetingAnalysis:
+    """Drops operations that target unknown items or repeat current or dismissed ones."""
+    known_ids = {item.id for item in request.items}
+    seen = {meeting_text_key(item.text) for item in request.items}
+    seen |= {meeting_text_key(text) for text in request.dismissed}
+    operations: list[MeetingOperation] = []
+    for operation in analysis.operations:
+        if isinstance(operation, MeetingAddOperation):
+            key = meeting_text_key(operation.text)
+            if key in seen:
+                continue
+            seen.add(key)
+        elif operation.id not in known_ids:
+            continue
+        operations.append(operation)
+    digest = analysis.digest.strip() if analysis.digest and request.expired_transcript else None
+    return MeetingAnalysis(operations=operations, digest=digest or None)
 
 
 class SessionView(BaseModel):

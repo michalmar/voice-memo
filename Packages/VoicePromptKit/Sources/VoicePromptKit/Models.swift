@@ -64,42 +64,114 @@ public enum MeetingInsightKind: String, Codable, Hashable, Sendable {
     case openQuestion = "open_question"
 }
 
-public struct MeetingInsight: Codable, Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public let kind: MeetingInsightKind
-    public let text: String
+public enum MeetingInsightStatus: String, Codable, Hashable, Sendable {
+    case open
+    case answered
+    case done
+    case superseded
 
-    public init(id: UUID = UUID(), kind: MeetingInsightKind, text: String) {
+    public var isResolved: Bool { self != .open }
+}
+
+/// One entry of the meeting minutes. The client owns the list; the backend only proposes operations on it.
+public struct MeetingInsight: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public var kind: MeetingInsightKind
+    public var status: MeetingInsightStatus
+    public var text: String
+    public var note: String?
+
+    public init(
+        id: String,
+        kind: MeetingInsightKind,
+        status: MeetingInsightStatus = .open,
+        text: String,
+        note: String? = nil
+    ) {
         self.id = id
         self.kind = kind
+        self.status = status
         self.text = text
+        self.note = note
     }
+}
+
+public enum MeetingOperation: Decodable, Equatable, Sendable {
+    case add(kind: MeetingInsightKind, text: String)
+    case update(id: String, text: String)
+    case resolve(id: String, status: MeetingInsightStatus, note: String?)
 
     enum CodingKeys: String, CodingKey {
-        case kind, text
+        case op, kind, id, text, status, note
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = UUID()
-        kind = try container.decode(MeetingInsightKind.self, forKey: .kind)
-        text = try container.decode(String.self, forKey: .text)
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(kind, forKey: .kind)
-        try container.encode(text, forKey: .text)
+        switch try container.decode(String.self, forKey: .op) {
+        case "add":
+            self = .add(
+                kind: try container.decode(MeetingInsightKind.self, forKey: .kind),
+                text: try container.decode(String.self, forKey: .text)
+            )
+        case "update":
+            self = .update(
+                id: try container.decode(String.self, forKey: .id),
+                text: try container.decode(String.self, forKey: .text)
+            )
+        case "resolve":
+            self = .resolve(
+                id: try container.decode(String.self, forKey: .id),
+                status: try container.decode(MeetingInsightStatus.self, forKey: .status),
+                note: try container.decodeIfPresent(String.self, forKey: .note)
+            )
+        case let op:
+            throw DecodingError.dataCorruptedError(
+                forKey: .op, in: container, debugDescription: "Unknown meeting operation \(op)"
+            )
+        }
     }
 }
 
-public struct MeetingAnalysis: Codable, Equatable, Sendable {
-    public let items: [MeetingInsight]
+public struct MeetingAnalysis: Decodable, Equatable, Sendable {
+    public let operations: [MeetingOperation]
+    public let digest: String?
+
+    public init(operations: [MeetingOperation], digest: String? = nil) {
+        self.operations = operations
+        self.digest = digest
+    }
 }
 
-struct MeetingAnalysisRequest: Codable, Sendable {
-    let context: String
-    let text: String
+/// The client-held meeting state sent for one analysis round.
+public struct MeetingAnalysisRequest: Encodable, Equatable, Sendable {
+    public var digest: String
+    public var expiredTranscript: String
+    public var transcript: String
+    public var newTranscript: String
+    public var items: [MeetingInsight]
+    public var dismissed: [String]
+
+    public init(
+        digest: String = "",
+        expiredTranscript: String = "",
+        transcript: String = "",
+        newTranscript: String,
+        items: [MeetingInsight] = [],
+        dismissed: [String] = []
+    ) {
+        self.digest = digest
+        self.expiredTranscript = expiredTranscript
+        self.transcript = transcript
+        self.newTranscript = newTranscript
+        self.items = items
+        self.dismissed = dismissed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case digest, transcript, items, dismissed
+        case expiredTranscript = "expired_transcript"
+        case newTranscript = "new_transcript"
+    }
 }
 
 public struct Session: Codable, Identifiable, Sendable {

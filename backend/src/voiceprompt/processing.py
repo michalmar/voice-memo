@@ -7,14 +7,92 @@ from uuid import UUID
 
 import httpx
 from azure.core.credentials_async import AsyncTokenCredential
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from .audio import to_speech_wav
 from .config import Settings
-from .models import MeetingAnalysis, SessionStatus
+from .models import MeetingAnalysis, MeetingAnalysisCreate, MeetingOperation, SessionStatus
 from .repository import Repository
 from .service import SessionService
 from .stitching import stitch_segments
+
+
+MEETING_ANALYSIS_PROMPT = """You keep the live minutes of a meeting from a streaming transcript. The transcript is not \
+diarized, may contain recognition errors, and may be in any language.
+
+The user message contains these sections:
+- EARLIER SUMMARY: a digest of the meeting before the transcript window; may be empty.
+- EXPIRED TRANSCRIPT: present only when speech has just left the transcript window.
+- TRANSCRIPT WINDOW: recent speech you already analyzed. Use it as context only.
+- CURRENT ITEMS: the minutes so far, one JSON object per line with id, kind, status, text, and optional note.
+- DISMISSED ITEMS: items the user deleted as unwanted.
+- NEW TRANSCRIPT: speech since your last analysis.
+
+Item kinds: decision is an explicit choice or agreement; action_item is concrete follow-up work, naming the \
+owner or deadline only when stated; open_question is an unresolved question, doubt, or blocker that needs an answer.
+
+Update the minutes for NEW TRANSCRIPT, read in the light of all earlier sections, by returning operations:
+- {"op":"add","kind":"decision|action_item|open_question","text":"..."} for an important item that no \
+current item covers.
+- {"op":"update","id":"...","text":"..."} when NEW TRANSCRIPT refines or corrects a current item, for example \
+with an owner, deadline, or scope. Give the complete new text.
+- {"op":"resolve","id":"...","status":"answered|done|superseded","note":"..."} when NEW TRANSCRIPT answers \
+a question (answered; the note states the answer), reports an action as completed (done), or reverses or \
+replaces an item (superseded; the note says by what).
+
+Rules:
+- Prefer updating a current item over adding a similar one. Never add a duplicate or paraphrase of a current \
+or dismissed item.
+- Use only ids that appear in CURRENT ITEMS.
+- Resolve only on explicit evidence; a question that is merely discussed stays open.
+- When a decision answers an open question, resolve the question and add the decision.
+- Keep texts short and self-contained, in the language of the transcript. Never invent owners, deadlines, \
+decisions, or facts.
+- Return an empty operations array when nothing important changed.
+
+When EXPIRED TRANSCRIPT is present, also return "digest": EARLIER SUMMARY rewritten to include EXPIRED \
+TRANSCRIPT, as compact prose of at most 1,200 characters in the language of the transcript, covering topics, \
+context, positions, and conclusions; it need not repeat CURRENT ITEMS. Otherwise omit digest.
+
+Return only strict JSON: {"operations":[...],"digest":"..."}"""
+
+_meeting_operation = TypeAdapter(MeetingOperation)
+
+
+def meeting_analysis_prompt(request: MeetingAnalysisCreate) -> str:
+    """Orders sections from most to least stable so consecutive requests share a cacheable prefix."""
+    sections = [("EARLIER SUMMARY", request.digest)]
+    if request.expired_transcript:
+        sections.append(("EXPIRED TRANSCRIPT", request.expired_transcript))
+    sections += [
+        ("TRANSCRIPT WINDOW", request.transcript),
+        ("CURRENT ITEMS", "\n".join(
+            json.dumps(item.model_dump(exclude_none=True), ensure_ascii=False) for item in request.items
+        )),
+        ("DISMISSED ITEMS", "\n".join(json.dumps(text, ensure_ascii=False) for text in request.dismissed)),
+        ("NEW TRANSCRIPT", request.new_transcript),
+    ]
+    return "\n\n".join(f"{title}:\n{content or '(none)'}" for title, content in sections)
+
+
+def parse_meeting_analysis(content: str) -> MeetingAnalysis:
+    """Parses the model's JSON, skipping individual malformed operations instead of failing the analysis."""
+    content = content.strip()
+    if content.startswith("```") and content.endswith("```"):
+        content = "\n".join(content.splitlines()[1:-1]).strip()
+    data = json.loads(content)
+    if not isinstance(data, dict):
+        raise ValueError("Foundry returned a meeting analysis that is not a JSON object")
+    raw_operations = data.get("operations")
+    operations = []
+    for raw in raw_operations if isinstance(raw_operations, list) else []:
+        try:
+            operations.append(_meeting_operation.validate_python(raw))
+        except ValidationError:
+            continue
+    digest = data.get("digest")
+    digest = digest.strip()[:4_000] if isinstance(digest, str) else ""
+    return MeetingAnalysis(operations=operations[:40], digest=digest or None)
 
 
 class SpeechClient(Protocol):
@@ -30,7 +108,7 @@ class SummaryClient(Protocol):
 
 
 class MeetingAnalysisClient(Protocol):
-    async def analyze_meeting(self, context: str, text: str) -> MeetingAnalysis: ...
+    async def analyze_meeting(self, request: MeetingAnalysisCreate) -> MeetingAnalysis: ...
 
 
 class CombinedPhrase(BaseModel):
@@ -154,18 +232,7 @@ class FoundryClient:
                 raise ValueError("Foundry returned an empty meeting summary")
             return summary
 
-    async def analyze_meeting(self, context: str, text: str) -> MeetingAnalysis:
-        system = (
-            "You extract live meeting intelligence from a rolling transcript. The context overlaps the previous "
-            "request and is provided only to resolve references. Return only items newly stated or materially "
-            "completed in NEW TRANSCRIPT; never repeat an item supported only by OVERLAP CONTEXT. Extract: "
-            "decision for explicit choices or agreements, action_item for concrete follow-up work, and "
-            "open_question for unresolved questions or blockers. Preserve the transcript language. Be concise, "
-            "do not infer owners, deadlines, decisions, or questions that were not stated. Return strict JSON "
-            'with this shape: {"items":[{"kind":"decision|action_item|open_question","text":"..."}]}. '
-            "Return an empty items array when there is nothing important."
-        )
-        user = f"OVERLAP CONTEXT:\n{context or '(none)'}\n\nNEW TRANSCRIPT:\n{text}"
+    async def analyze_meeting(self, request: MeetingAnalysisCreate) -> MeetingAnalysis:
         url = (
             f"{self.settings.foundry_endpoint.rstrip('/')}/openai/deployments/"
             f"{self.settings.cleanup_deployment}/chat/completions"
@@ -176,16 +243,13 @@ class FoundryClient:
                 params={"api-version": self.settings.foundry_api_version},
                 headers={**await self._headers(), "Content-Type": "application/json"},
                 json={"messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
+                    {"role": "system", "content": MEETING_ANALYSIS_PROMPT},
+                    {"role": "user", "content": meeting_analysis_prompt(request)},
                 ]},
             )
             response.raise_for_status()
-            content = ChatCompletion.model_validate(response.json()).choices[0].message.content.strip()
-            if content.startswith("```") and content.endswith("```"):
-                lines = content.splitlines()
-                content = "\n".join(lines[1:-1]).strip()
-            return MeetingAnalysis.model_validate_json(content)
+            content = ChatCompletion.model_validate(response.json()).choices[0].message.content
+            return parse_meeting_analysis(content)
 
 
 class Processor:

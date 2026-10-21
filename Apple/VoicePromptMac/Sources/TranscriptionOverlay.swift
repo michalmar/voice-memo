@@ -6,14 +6,17 @@ import VoicePromptKit
 @MainActor
 final class TranscriptionOverlayPresentation: ObservableObject {
     @Published private(set) var isMinimized = false
+    @Published private(set) var isHidden = false
     private var captureState = TranscriptionController.CaptureState.idle
     private var hasError = false
 
     func update(captureState: TranscriptionController.CaptureState, hasError: Bool) {
         if captureState != .listening || hasError {
             isMinimized = false
+            isHidden = false
         } else if self.captureState != .listening {
             isMinimized = true
+            isHidden = false
         }
         self.captureState = captureState
         self.hasError = hasError
@@ -22,6 +25,14 @@ final class TranscriptionOverlayPresentation: ObservableObject {
     func setMinimized(_ minimized: Bool) {
         guard captureState == .listening, !hasError else { return }
         isMinimized = minimized
+    }
+
+    func setHidden(_ hidden: Bool) {
+        guard captureState == .listening, !hasError else { return }
+        if hidden {
+            isMinimized = true
+        }
+        isHidden = hidden
     }
 }
 
@@ -79,11 +90,17 @@ enum TranscriptionOverlayLayout {
 final class TranscriptionOverlayController {
     private let panel: NSPanel
     private let controller: TranscriptionController
-    private let presentation = TranscriptionOverlayPresentation()
+    private let presentation: TranscriptionOverlayPresentation
     private var sizeSubscription: AnyCancellable?
+    private var visibilitySubscription: AnyCancellable?
 
-    init(controller: TranscriptionController, shortcut: GlobalShortcutManager) {
+    init(
+        controller: TranscriptionController,
+        shortcut: GlobalShortcutManager,
+        presentation: TranscriptionOverlayPresentation
+    ) {
         self.controller = controller
+        self.presentation = presentation
         panel = TranscriptionPanel(
             contentRect: NSRect(origin: .zero, size: TranscriptionOverlayLayout.expandedSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -111,12 +128,15 @@ final class TranscriptionOverlayController {
         sizeSubscription = presentation.$isMinimized.removeDuplicates().sink { [weak self] minimized in
             self?.resize(minimized: minimized)
         }
+        visibilitySubscription = presentation.$isHidden.dropFirst().removeDuplicates().sink { [weak self] _ in
+            self?.update()
+        }
     }
 
     func update() {
-        guard controller.isVisible else {
+        presentation.update(captureState: controller.captureState, hasError: controller.lastError != nil)
+        guard controller.isVisible, !presentation.isHidden else {
             panel.orderOut(nil)
-            presentation.update(captureState: controller.captureState, hasError: controller.lastError != nil)
             return
         }
         if !panel.isVisible {
@@ -124,7 +144,6 @@ final class TranscriptionOverlayController {
                 position()
             }
         }
-        presentation.update(captureState: controller.captureState, hasError: controller.lastError != nil)
         resize(minimized: presentation.isMinimized)
         panel.orderFrontRegardless()
     }
@@ -200,6 +219,7 @@ struct TranscriptionOverlay: View {
                                 .frame(height: 92)
                             MeetingInsightsView(
                                 insights: controller.meetingInsights,
+                                highlightedIDs: controller.highlightedMeetingInsightIDs,
                                 isAnalyzing: controller.meetingHelperIsAnalyzing,
                                 error: controller.meetingHelperError,
                                 copyMarkdown: controller.copyMeetingInsightsAsMarkdown,
@@ -240,8 +260,8 @@ struct TranscriptionOverlay: View {
         .onChange(of: isMinimized) {
             if !isMinimized { controller.markMeetingInsightsSeen() }
         }
-        .onChange(of: controller.meetingInsights.count) {
-            if !isMinimized { controller.markMeetingInsightsSeen() }
+        .onChange(of: controller.unreadMeetingInsights) {
+            if !isMinimized && controller.unreadMeetingInsights > 0 { controller.markMeetingInsightsSeen() }
         }
     }
 
@@ -279,6 +299,17 @@ struct TranscriptionOverlay: View {
             HStack(spacing: 8) {
                 refineToggle
                 meetingHelperToggle
+                Button {
+                    presentation.setHidden(true)
+                } label: {
+                    Image(systemName: "menubar.rectangle")
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(HUDButtonStyle())
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .help("Hide recording HUD in the menu bar")
+                .accessibilityLabel("Hide recording HUD in the menu bar")
+                .accessibilityIdentifier("hide-recording-hud")
                 stopButton(size: 24)
             }
         }
@@ -603,12 +634,11 @@ struct LiveTranscript: View {
 
 private struct MeetingInsightsView: View {
     let insights: [MeetingInsight]
+    let highlightedIDs: Set<String>
     let isAnalyzing: Bool
     let error: String?
     let copyMarkdown: () -> Void
-    let deleteInsight: (UUID) -> Void
-
-    private let kinds: [MeetingInsightKind] = [.decision, .actionItem, .openQuestion]
+    let deleteInsight: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -641,35 +671,19 @@ private struct MeetingInsightsView: View {
                             .foregroundStyle(error == nil ? Color.secondary : Color.orange)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        ForEach(kinds, id: \.self) { kind in
+                        ForEach(MeetingInsightKind.displayOrder, id: \.self) { kind in
                             let items = insights.filter { $0.kind == kind }
                             if !items.isEmpty {
-                                VStack(alignment: .leading, spacing: 5) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Label(kind.title, systemImage: kind.systemImage)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
-                                    ForEach(items) { item in
-                                        HStack(alignment: .firstTextBaseline, spacing: 7) {
-                                            Image(systemName: kind.systemImage)
-                                                .font(.caption2)
-                                                .foregroundStyle(Color.accentColor)
-                                                .frame(width: 13)
-                                                .accessibilityHidden(true)
-                                            Text(item.text)
-                                                .font(.callout)
-                                                .textSelection(.enabled)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                            Button {
-                                                deleteInsight(item.id)
-                                            } label: {
-                                                Image(systemName: "trash")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            .buttonStyle(.borderless)
-                                            .help("Delete this \(kind.title.dropLast().lowercased())")
-                                            .accessibilityLabel("Delete \(kind.title.dropLast())")
-                                        }
+                                    ForEach(items.openFirst) { item in
+                                        MeetingInsightRow(
+                                            item: item,
+                                            isHighlighted: highlightedIDs.contains(item.id),
+                                            delete: { deleteInsight(item.id) }
+                                        )
                                     }
                                 }
                             }
@@ -688,6 +702,53 @@ private struct MeetingInsightsView: View {
         }
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct MeetingInsightRow: View {
+    let item: MeetingInsight
+    let isHighlighted: Bool
+    let delete: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: item.systemImage)
+                .font(.caption2)
+                .foregroundStyle(item.status.isResolved ? Color.secondary : Color.accentColor)
+                .frame(width: 13)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.text)
+                    .font(.callout)
+                    .strikethrough(item.status == .superseded)
+                    .foregroundStyle(item.status.isResolved ? Color.secondary : Color.primary)
+                    .textSelection(.enabled)
+                if let caption = item.statusCaption {
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            Button(action: delete) {
+                Image(systemName: "trash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Delete this \(item.kind.title.dropLast().lowercased())")
+            .accessibilityLabel("Delete \(item.kind.title.dropLast())")
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
+        .background(
+            isHighlighted ? Color.accentColor.opacity(0.14) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: isHighlighted)
     }
 }
 
