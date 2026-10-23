@@ -51,9 +51,23 @@ enum TranscriptionOverlayLayout {
         isMinimized: Bool,
         hasError: Bool,
         isLive: Bool = false,
-        meetingHelperEnabled: Bool = false
+        meetingHelperEnabled: Bool = false,
+        preferredExpandedSize: NSSize? = nil
     ) -> NSSize {
         if hasError { return errorSize }
+        let minimum = minimumSize(
+            isMinimized: isMinimized, isLive: isLive, meetingHelperEnabled: meetingHelperEnabled
+        )
+        guard !isMinimized, let preferredExpandedSize else { return minimum }
+        return NSSize(
+            width: max(minimum.width, preferredExpandedSize.width),
+            height: max(minimum.height, preferredExpandedSize.height)
+        )
+    }
+
+    private static func minimumSize(
+        isMinimized: Bool, isLive: Bool, meetingHelperEnabled: Bool
+    ) -> NSSize {
         if meetingHelperEnabled {
             if isMinimized { return isLive ? liveMinimizedSize : meetingMinimizedSize }
             if isLive { return meetingExpandedSize }
@@ -77,7 +91,8 @@ enum TranscriptionOverlayLayout {
     }
 
     static func frame(resizing frame: NSRect, to size: NSSize, within screen: NSRect) -> NSRect {
-        NSRect(
+        let size = NSSize(width: min(size.width, screen.width), height: min(size.height, screen.height))
+        return NSRect(
             x: min(max(frame.midX - size.width / 2, screen.minX), screen.maxX - size.width),
             y: min(max(frame.maxY - size.height, screen.minY), screen.maxY - size.height),
             width: size.width,
@@ -88,11 +103,12 @@ enum TranscriptionOverlayLayout {
 
 @MainActor
 final class TranscriptionOverlayController {
-    private let panel: NSPanel
+    private let panel: TranscriptionPanel
     private let controller: TranscriptionController
     private let presentation: TranscriptionOverlayPresentation
     private var sizeSubscription: AnyCancellable?
     private var visibilitySubscription: AnyCancellable?
+    private var preferredExpandedSize: NSSize?
 
     init(
         controller: TranscriptionController,
@@ -107,6 +123,9 @@ final class TranscriptionOverlayController {
             backing: .buffered,
             defer: false
         )
+        panel.onHandleResizeEnded = { [weak self] in
+            self?.rememberExpandedSize()
+        }
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isOpaque = false
@@ -125,17 +144,27 @@ final class TranscriptionOverlayController {
         )
         hostingView.sizingOptions = []
         panel.contentView = hostingView
-        sizeSubscription = presentation.$isMinimized.removeDuplicates().sink { [weak self] minimized in
-            self?.resize(minimized: minimized)
-        }
-        visibilitySubscription = presentation.$isHidden.dropFirst().removeDuplicates().sink { [weak self] _ in
-            self?.update()
+        sizeSubscription = presentation.$isMinimized
+            .removeDuplicates()
+            // Resizing lays out SwiftUI synchronously; wait until @Published stores the new state.
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.resize(minimized: self.presentation.isMinimized)
+            }
+        visibilitySubscription = presentation.$isHidden.dropFirst().removeDuplicates().sink { [weak self] hidden in
+            // @Published emits before isHidden stores the new value.
+            self?.updateVisibility(isHidden: hidden)
         }
     }
 
     func update() {
         presentation.update(captureState: controller.captureState, hasError: controller.lastError != nil)
-        guard controller.isVisible, !presentation.isHidden else {
+        updateVisibility(isHidden: presentation.isHidden)
+    }
+
+    private func updateVisibility(isHidden: Bool) {
+        guard controller.isVisible, !isHidden else {
             panel.orderOut(nil)
             return
         }
@@ -149,12 +178,26 @@ final class TranscriptionOverlayController {
     }
 
     private func resize(minimized: Bool) {
+        guard !panel.inLiveResize, !panel.isResizingWithHandle else { return }
         guard let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
-        let size = TranscriptionOverlayLayout.size(
+        let minimum = TranscriptionOverlayLayout.size(
             isMinimized: minimized,
             hasError: controller.lastError != nil,
             isLive: controller.showsLiveText,
             meetingHelperEnabled: controller.meetingHelperEnabled
+        )
+        let isResizable = !minimized && controller.lastError == nil
+        panel.minimumResizeSize = NSSize(
+            width: min(minimum.width, screen.visibleFrame.width),
+            height: min(minimum.height, screen.visibleFrame.height)
+        )
+        panel.allowsUserResize = isResizable
+        let size = TranscriptionOverlayLayout.size(
+            isMinimized: minimized,
+            hasError: controller.lastError != nil,
+            isLive: controller.showsLiveText,
+            meetingHelperEnabled: controller.meetingHelperEnabled,
+            preferredExpandedSize: preferredExpandedSize
         )
         let frame = TranscriptionOverlayLayout.frame(
             resizing: panel.frame, to: size, within: screen.visibleFrame
@@ -164,6 +207,12 @@ final class TranscriptionOverlayController {
             context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
             panel.setFrame(frame, display: true, animate: panel.isVisible && context.duration > 0)
         }
+    }
+
+    private func rememberExpandedSize() {
+        guard panel.allowsUserResize else { return }
+        preferredExpandedSize = panel.frame.size
+        resize(minimized: presentation.isMinimized)
     }
 
     private func position() {
@@ -176,7 +225,13 @@ final class TranscriptionOverlayController {
     }
 }
 
-private final class TranscriptionPanel: NSPanel {
+final class TranscriptionPanel: NSPanel {
+    var allowsUserResize = false
+    // NSHostingView can overwrite NSWindow.minSize during layout.
+    var minimumResizeSize = NSSize.zero
+    var isResizingWithHandle = false
+    var onHandleResizeEnded: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
 }
 
@@ -199,6 +254,10 @@ struct TranscriptionOverlay: View {
             isLive: controller.showsLiveText,
             meetingHelperEnabled: controller.meetingHelperEnabled
         )
+    }
+
+    private var isResizable: Bool {
+        !isMinimized && controller.lastError == nil
     }
 
     var body: some View {
@@ -240,8 +299,13 @@ struct TranscriptionOverlay: View {
             }
         }
         .frame(
-            width: size.width - 20,
-            height: size.height - 20
+            minWidth: size.width - 20,
+            idealWidth: size.width - 20,
+            maxWidth: isResizable ? .infinity : size.width - 20,
+            minHeight: size.height - 20,
+            idealHeight: size.height - 20,
+            maxHeight: isResizable ? .infinity : size.height - 20,
+            alignment: .top
         )
         .background {
             RoundedRectangle(cornerRadius: isMinimized ? 20 : 18, style: .continuous)
@@ -256,6 +320,22 @@ struct TranscriptionOverlay: View {
                 .strokeBorder(contrast == .increased ? Color.primary : .white.opacity(0.16))
                 .allowsHitTesting(false)
         }
+        .overlay(alignment: .bottomTrailing) {
+            if isResizable {
+                ZStack {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                    WindowResizeArea()
+                        .contentShape(Rectangle())
+                }
+                .frame(width: 24, height: 24)
+                .help("Drag to resize the HUD")
+                .accessibilityLabel("Resize recording HUD")
+            }
+        }
         .padding(10)
         .onChange(of: isMinimized) {
             if !isMinimized { controller.markMeetingInsightsSeen() }
@@ -267,6 +347,8 @@ struct TranscriptionOverlay: View {
 
     private var minimizedContent: some View {
         HStack(spacing: 12) {
+            PanelDragHandle()
+
             Button {
                 presentation.setMinimized(false)
             } label: {
@@ -790,7 +872,9 @@ private struct PanelDragHandle: View {
 
 private struct WindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
-        DragView()
+        let view = DragView()
+        view.identifier = NSUserInterfaceItemIdentifier("recording-hud-drag-area")
+        return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {}
@@ -802,6 +886,77 @@ private struct WindowDragArea: NSViewRepresentable {
 
         override func resetCursorRects() {
             addCursorRect(bounds, cursor: .openHand)
+        }
+    }
+}
+
+private struct WindowResizeArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = ResizeView()
+        view.identifier = NSUserInterfaceItemIdentifier("recording-hud-resize-area")
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class ResizeView: NSView {
+        private var startFrame: NSRect?
+        private var startPoint: NSPoint?
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let panel = window as? TranscriptionPanel, panel.allowsUserResize else { return }
+            startFrame = panel.frame
+            startPoint = panel.convertPoint(toScreen: event.locationInWindow)
+            panel.isResizingWithHandle = true
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let panel = window as? TranscriptionPanel, panel.isResizingWithHandle,
+                  let startFrame, let startPoint, let screen = panel.screen
+            else { return }
+            let point = panel.convertPoint(toScreen: event.locationInWindow)
+            let visible = screen.visibleFrame
+            let width = min(
+                max(panel.minimumResizeSize.width, startFrame.width + point.x - startPoint.x),
+                visible.maxX - startFrame.minX
+            )
+            let height = min(
+                max(panel.minimumResizeSize.height, startFrame.height - point.y + startPoint.y),
+                startFrame.maxY - visible.minY
+            )
+            panel.setFrame(
+                NSRect(x: startFrame.minX, y: startFrame.maxY - height, width: width, height: height),
+                display: true
+            )
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            finishResize()
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            finishResize()
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        private func finishResize() {
+            guard let panel = window as? TranscriptionPanel, panel.isResizingWithHandle else { return }
+            startFrame = nil
+            startPoint = nil
+            panel.isResizingWithHandle = false
+            panel.onHandleResizeEnded?()
+        }
+
+        override func resetCursorRects() {
+            if #available(macOS 15.0, *) {
+                addCursorRect(bounds, cursor: .frameResize(position: .bottomRight, directions: [.inward, .outward]))
+            } else {
+                addCursorRect(bounds, cursor: .resizeLeftRight)
+            }
         }
     }
 }

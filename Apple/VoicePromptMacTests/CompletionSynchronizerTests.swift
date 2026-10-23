@@ -1418,6 +1418,199 @@ struct CompletionSynchronizerTests {
         #expect(HTTPStub.shared.recordedRequests.isEmpty)
     }
 
+    @Test(arguments: [false, true])
+    func hudVisibilityChangesImmediatelyWithoutAnotherControllerUpdate(expanded: Bool) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: "quickTranscriptionShortcutEnabled")
+        let controller = transcriptionController(h, recorder: TestQuickRecorder())
+        let shortcut = GlobalShortcutManager(defaults: h.defaults) {}
+        let presentation = TranscriptionOverlayPresentation()
+        let existingWindows = NSApp.windows
+        let overlay = TranscriptionOverlayController(
+            controller: controller, shortcut: shortcut, presentation: presentation
+        )
+        await controller.startListening()
+        overlay.update()
+        let panel = try #require(NSApp.windows.first { window in
+            window is NSPanel && !existingWindows.contains { $0 === window }
+        })
+        defer { panel.orderOut(nil) }
+        #expect(panel.isVisible)
+
+        if expanded { presentation.setMinimized(false) }
+        for _ in 0..<3 {
+            presentation.setHidden(true)
+            #expect(presentation.isHidden)
+            #expect(!panel.isVisible)
+            presentation.setHidden(false)
+            #expect(!presentation.isHidden)
+            #expect(panel.isVisible)
+        }
+
+        presentation.setHidden(true)
+        controller.show(NSError(domain: "HUDVisibilityTests", code: 1))
+        overlay.update()
+        #expect(panel.isVisible)
+        #expect(!presentation.isHidden)
+        #expect(!presentation.isMinimized)
+
+        controller.dismissError()
+        overlay.update()
+        presentation.setHidden(true)
+        #expect(!panel.isVisible)
+        await controller.cancelListening()
+        overlay.update()
+        #expect(!panel.isVisible)
+        #expect(!presentation.isHidden)
+    }
+
+    @Test(arguments: [0, 1, 2])
+    func expandedHUDResizesAndKeepsItsSizeAcrossUpdatesAndMinimizing(mode: Int) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: "quickTranscriptionShortcutEnabled")
+        h.defaults.set(mode == 2, forKey: QuickTranscriptionDefaults.meetingHelper)
+        if mode == 2 {
+            HTTPStub.shared.configure([(200, """
+            {"operations":[
+              {"op":"add","kind":"decision","text":"Ship Friday after QA signs off."},
+              {"op":"add","kind":"action_item","text":"Prepare release notes and the rollout checklist."},
+              {"op":"add","kind":"open_question","text":"Who monitors the rollout and handles rollback?"}
+            ]}
+            """)])
+        }
+        let recorder = TestQuickRecorder()
+        let words = String(repeating: "Meeting transcript with enough words to scroll. ", count: 100)
+        let controller = transcriptionController(
+            h, recorder: recorder,
+            streamConnector: mode > 0 ? TestDictationRelay(hypothesis: words, transcript: words) : nil
+        )
+        let shortcut = GlobalShortcutManager(defaults: h.defaults) {}
+        let presentation = TranscriptionOverlayPresentation()
+        let existingWindows = NSApp.windows
+        let overlay = TranscriptionOverlayController(
+            controller: controller, shortcut: shortcut, presentation: presentation
+        )
+        await controller.startListening()
+        if mode > 0 {
+            await recorder.capture(seconds: mode == 2 ? 31 : 0.1)
+            try await waitUntil { controller.liveText.hasSuffix(words.trimmingCharacters(in: .whitespaces)) }
+            if mode == 2 {
+                try await waitUntil { controller.meetingInsights.count == 3 && !controller.meetingHelperIsAnalyzing }
+            }
+        }
+        overlay.update()
+        let panel = try #require(NSApp.windows.first { window in
+            window is NSPanel && !existingWindows.contains { $0 === window }
+        })
+        defer { panel.orderOut(nil) }
+        panel.orderOut(nil)
+        let resizingPanel = try #require(panel as? TranscriptionPanel)
+        #expect(!resizingPanel.allowsUserResize)
+        presentation.setMinimized(false)
+        try await waitUntil { resizingPanel.allowsUserResize }
+        panel.orderFrontRegardless()
+        #expect(resizingPanel.allowsUserResize)
+
+        let minimum = TranscriptionOverlayLayout.size(
+            isMinimized: false, hasError: false, isLive: mode > 0, meetingHelperEnabled: mode == 2
+        )
+        #expect(resizingPanel.minimumResizeSize == minimum)
+        let screen = try #require(panel.screen).visibleFrame
+        panel.setFrameOrigin(NSPoint(x: screen.minX + 40, y: screen.maxY - minimum.height - 40))
+        func scrollViews(in view: NSView) -> [NSScrollView] {
+            if let scroll = view as? NSScrollView { return [scroll] }
+            return view.subviews.flatMap { scrollViews(in: $0) }
+        }
+        let content = try #require(panel.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+        content.layoutSubtreeIfNeeded()
+        let originalScrollHeights = scrollViews(in: content).map(\.frame.height)
+        #expect(originalScrollHeights.count == mode)
+
+        let enlarged = NSSize(width: minimum.width + 160, height: minimum.height + 180)
+        func resizeArea(in view: NSView) -> NSView? {
+            if view.identifier?.rawValue == "recording-hud-resize-area" { return view }
+            return view.subviews.lazy.compactMap { resizeArea(in: $0) }.first
+        }
+        let handle = try #require(resizeArea(in: content))
+        let handlePoint = handle.convert(NSPoint(x: handle.bounds.midX, y: handle.bounds.midY), to: nil)
+        let contentParent = try #require(content.superview)
+        #expect(content.hitTest(contentParent.convert(handlePoint, from: nil)) === handle)
+        #expect(handle.acceptsFirstMouse(for: nil))
+        let start = panel.convertPoint(toScreen: handlePoint)
+        let originalFrame = panel.frame
+        #expect(resizingPanel.minimumResizeSize == minimum)
+        func sendMouse(_ type: NSEvent.EventType, at screenPoint: NSPoint) throws {
+            let event = try #require(NSEvent.mouseEvent(
+                with: type, location: panel.convertPoint(fromScreen: screenPoint),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1
+            ))
+            panel.sendEvent(event)
+        }
+        try sendMouse(.leftMouseDown, at: start)
+        #expect(resizingPanel.isResizingWithHandle)
+        try sendMouse(.leftMouseDragged, at: NSPoint(x: start.x - 100, y: start.y + 100))
+        #expect(panel.frame.size == minimum)
+        try sendMouse(.leftMouseDragged, at: NSPoint(x: screen.maxX + 500, y: screen.minY - 500))
+        #expect(panel.frame.maxX == screen.maxX)
+        #expect(panel.frame.minY == screen.minY)
+        #expect(panel.frame.minX == originalFrame.minX)
+        #expect(panel.frame.maxY == originalFrame.maxY)
+        let end = NSPoint(x: start.x + 160, y: start.y - 180)
+        try sendMouse(.leftMouseDragged, at: end)
+        #expect(panel.frame.size == enlarged)
+        #expect(panel.frame.minX == originalFrame.minX)
+        #expect(panel.frame.maxY == originalFrame.maxY)
+        overlay.update()
+        #expect(panel.frame.size == enlarged)
+        try sendMouse(.leftMouseUp, at: end)
+        #expect(!resizingPanel.isResizingWithHandle)
+        try await Task.sleep(for: .milliseconds(50))
+        content.layoutSubtreeIfNeeded()
+        #expect(content.frame.size == enlarged)
+        let enlargedScrollHeights = scrollViews(in: content).map(\.frame.height)
+        if mode > 0 {
+            #expect(zip(originalScrollHeights, enlargedScrollHeights).contains { $1 > $0 + 150 },
+                    "Scroll heights: \(originalScrollHeights) -> \(enlargedScrollHeights)")
+        }
+
+        for _ in 0..<3 {
+            overlay.update()
+            #expect(panel.frame.size == enlarged)
+        }
+        panel.orderOut(nil)
+        presentation.setMinimized(true)
+        try await waitUntil { !resizingPanel.allowsUserResize }
+        #expect(!resizingPanel.allowsUserResize)
+        #expect(panel.frame.size == TranscriptionOverlayLayout.size(
+            isMinimized: true, hasError: false, isLive: mode > 0, meetingHelperEnabled: mode == 2
+        ))
+        try await Task.sleep(for: .milliseconds(50))
+        content.layoutSubtreeIfNeeded()
+        #expect(resizeArea(in: content) == nil)
+        func hasDragArea(in view: NSView) -> Bool {
+            view.identifier?.rawValue == "recording-hud-drag-area"
+                || view.subviews.contains { hasDragArea(in: $0) }
+        }
+        #expect(hasDragArea(in: content))
+        presentation.setMinimized(false)
+        try await waitUntil { resizingPanel.allowsUserResize }
+        #expect(panel.frame.size == enlarged)
+        controller.show(NSError(domain: "HUDResizeTests", code: 1))
+        overlay.update()
+        #expect(!resizingPanel.allowsUserResize)
+        #expect(panel.frame.size == TranscriptionOverlayLayout.errorSize)
+        panel.orderOut(nil)
+        controller.dismissError()
+        overlay.update()
+        #expect(panel.frame.size == enlarged)
+        await controller.cancelListening()
+    }
+
     @Test func hudRendersAtItsCompactAndOriginalExpandedSizes() async throws {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }

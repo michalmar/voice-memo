@@ -60,6 +60,13 @@ icon-labeled **Refine with Luna** and **Meeting helper** switches, and a small
 **Stop** button. Meeting helper is off by default. Click the waveform to expand it to the
 full HUD, which adds an elapsed **MM:SS** timer, **Cancel**, and a minimize control.
 Both switches stay visible in both layouts; hover over either icon to see what it does.
+Drag the dotted grip to move the HUD, including while minimized. When expanded,
+drag the bottom-right resize handle to resize the whole HUD and give meeting decisions,
+actions, and open questions more room. Your chosen size is retained when you minimize
+and reopen the HUD.
+Use the menu-bar icon button in the compact HUD to hide it while recording continues,
+then choose **Show Recording HUD** in the menu-bar menu to restore it. Both actions
+take effect immediately without waiting for transcription or Meeting helper updates.
 The timer tracks
 recorded audio from the beginning and keeps counting while minimized. Processing
 and errors automatically use the expanded HUD.

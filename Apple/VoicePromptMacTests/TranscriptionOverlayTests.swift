@@ -117,6 +117,43 @@ struct TranscriptionOverlayTests {
         #expect(on.count <= 75 && off.count <= 75)
     }
 
+    @Test func expandedSizeHonorsTheUserPreferenceWithoutChangingCompactOrErrorSizes() {
+        let preferred = NSSize(width: 800, height: 700)
+        for live in [false, true] {
+            for meeting in [false, true] {
+                #expect(TranscriptionOverlayLayout.size(
+                    isMinimized: false, hasError: false, isLive: live,
+                    meetingHelperEnabled: meeting, preferredExpandedSize: preferred
+                ) == preferred)
+                for minimized in [false, true] {
+                    #expect(TranscriptionOverlayLayout.size(
+                        isMinimized: minimized, hasError: true, isLive: live,
+                        meetingHelperEnabled: meeting, preferredExpandedSize: preferred
+                    ) == TranscriptionOverlayLayout.errorSize)
+                }
+                #expect(TranscriptionOverlayLayout.size(
+                    isMinimized: true, hasError: false, isLive: live,
+                    meetingHelperEnabled: meeting, preferredExpandedSize: preferred
+                ) == TranscriptionOverlayLayout.size(
+                    isMinimized: true, hasError: false, isLive: live, meetingHelperEnabled: meeting
+                ))
+            }
+        }
+        #expect(TranscriptionOverlayLayout.size(
+            isMinimized: false, hasError: false, isLive: true, meetingHelperEnabled: true,
+            preferredExpandedSize: NSSize(width: 200, height: 100)
+        ) == TranscriptionOverlayLayout.meetingExpandedSize)
+    }
+
+    @Test func oversizedExpandedHUDIsConstrainedToTheCurrentDisplay() {
+        let screen = NSRect(x: -1024, y: 24, width: 1024, height: 744)
+        let frame = TranscriptionOverlayLayout.frame(
+            resizing: NSRect(x: -800, y: 600, width: 300, height: 60),
+            to: NSSize(width: 1600, height: 1000), within: screen
+        )
+        #expect(frame == screen)
+    }
+
     @Test func meetingHelperHoverTextExplainsAvailabilityAndPurpose() {
         #expect(TranscriptionOverlay.meetingHelperHelp(isOn: false, isLiveAvailable: true)
             == "Meeting helper is off.")
