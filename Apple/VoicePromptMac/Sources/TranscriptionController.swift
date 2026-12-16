@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import Combine
 import OSLog
 import VoicePromptKit
 
@@ -25,55 +26,53 @@ enum QuickTranscriptionDefaults {
 @MainActor
 final class TranscriptionController: ObservableObject {
     enum CaptureState: Equatable {
-        case idle
-        case listening
-        case starting
+        case idle, starting, listening, stopping
     }
 
     enum ProcessingPhase: Equatable {
-        case transcribing
-        case refining
+        case finishing, transcribing, refining
     }
 
     @Published private(set) var captureState: CaptureState = .idle
     @Published private(set) var level = 0.04
     @Published private(set) var recordingDuration: TimeInterval = 0
-    @Published private(set) var activeTranscriptions = 0
     @Published private(set) var lastError: String?
-    /// Live dictation text for the current recording: confirmed words followed by provisional ones.
+    @Published private(set) var deliveryMessage: String?
     @Published private(set) var liveText = ""
-    /// Whether the current recording is being transcribed live, even before the first words arrive.
+    @Published private(set) var confirmedText = ""
     @Published private(set) var isLiveTranscriptionActive = false
+    @Published private(set) var isReconnecting = false
+    @Published private(set) var isMicrophoneInterrupted = false
+    @Published private(set) var audioIncomplete = false
     @Published private(set) var meetingHelperEnabled = false
-    @Published private(set) var meetingInsights: [MeetingInsight] = []
-    @Published private(set) var unreadMeetingInsights = 0
-    @Published private(set) var meetingHelperError: String?
-    @Published private(set) var meetingHelperIsAnalyzing = false
-    /// Items the latest analysis added or changed, highlighted briefly in the HUD.
-    @Published private(set) var highlightedMeetingInsightIDs: Set<String> = []
+    @Published private(set) var localRecordings: [LocalRecording] = []
     @Published private var processingPhases: [UUID: ProcessingPhase] = [:]
     @Published private var refinementRequests: Set<UUID> = []
+    private(set) var isMicrophoneDenied = false
+    private(set) var errorTitle = "Recording issue"
+    let notesStore: MeetingNotesStore
 
     private let recorder: any QuickRecording
     private var captureID: UUID?
+    private var captureGeneration = 0
+    private var delivery: ImmediateDelivery?
+    private var foregroundID: UUID?
+    private var lastRecording: LocalRecording?
+    private var deliveredID: UUID?
+    private var messageTask: Task<Void, Never>?
     private let streamConnector: (any DictationStreamConnecting)?
     private var stream: DictationStreamSession?
-    private var liveTextTask: Task<Void, Never>?
-    private var confirmedTextTask: Task<Void, Never>?
-    private var meetingWindow = MeetingTranscriptWindow()
-    private var meetingLedger = MeetingLedger()
-    /// At most one analysis runs at a time so each one sees the minutes the previous one produced.
-    private var meetingAnalysisTask: Task<Void, Never>?
-    private var meetingDueTask: Task<Void, Never>?
-    private var meetingHighlightTask: Task<Void, Never>?
-    private var meetingAnalysisGeneration = UUID()
-    private var meetingFlushRequested = false
+    private var streamTasks: [Task<Void, Never>] = []
+    private var meeting: MeetingSession?
+    private var meetingChanges: AnyCancellable?
+    private var notesChanges: AnyCancellable?
+    private var finishingMeetings: [UUID: MeetingSession] = [:]
     private let now: () -> Date
     private let client: APIClient
     private let synchronizer: CompletionSynchronizer
-    private let clipboard: any ClipboardWriting
     private let defaults: UserDefaults
     private let fileManager: FileManager
+    private let recovery: RecordingRecovery
     private let logger = Logger(subsystem: "com.michalmar.voiceprompt.macos", category: "QuickTranscription")
 
     static var recordingDirectory: URL {
@@ -82,11 +81,11 @@ final class TranscriptionController: ObservableObject {
     }
 
     var isVisible: Bool {
-        captureState != .idle || activeTranscriptions > 0 || lastError != nil
+        captureState != .idle || foregroundPhase != nil || lastError != nil || deliveryMessage != nil
     }
 
     var showsLiveText: Bool {
-        captureState == .listening && isLiveTranscriptionActive
+        captureState == .listening && (isLiveTranscriptionActive || !confirmedText.isEmpty)
     }
 
     var recordingTime: String {
@@ -94,362 +93,389 @@ final class TranscriptionController: ObservableObject {
             .formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2)))
     }
 
-    var displayedProcessingPhase: ProcessingPhase {
-        refiningTranscriptions > 0 ? .refining : .transcribing
+    private var foregroundPhase: ProcessingPhase? { foregroundID.flatMap { processingPhases[$0] } }
+    var displayedProcessingPhase: ProcessingPhase { foregroundPhase ?? .transcribing }
+    var activeTranscriptions: Int { processingPhases.count }
+    var refiningTranscriptions: Int { processingPhases.values.count { $0 == .refining } }
+    var refinementRequestedTranscriptions: Int { refinementRequests.count }
+    var meetingInsights: [MeetingInsight] { meeting?.insights ?? [] }
+    var highlightedMeetingInsightIDs: Set<String> { meeting?.highlightedIDs ?? [] }
+    var unreadMeetingInsights: Int { meeting?.unreadCount ?? 0 }
+    var meetingHelperError: String? { meeting?.error }
+    var meetingHelperIsAnalyzing: Bool { meeting?.isAnalyzing == true }
+    var canUndoMeetingDeletion: Bool { meeting?.canUndoDeletion == true }
+    var requiresSignIn: Bool { synchronizer.requiresSignIn || lastRecording?.needsSignIn == true }
+    var hasLastRecording: Bool { lastRecording?.hasAudio == true }
+    var canRetryLastFailure: Bool { lastRecording?.canRetry == true }
+    var canCopyDelivery: Bool { deliveredID != nil }
+    private var pasteEnabled: Bool {
+        defaults.object(forKey: "pasteQuickTranscription") == nil || defaults.bool(forKey: "pasteQuickTranscription")
     }
-
-    var refiningTranscriptions: Int {
-        processingPhases.values.count { $0 == .refining }
-    }
-
-    var refinementRequestedTranscriptions: Int {
-        refinementRequests.count
+    var targetDescription: String {
+        if meetingHelperEnabled { return "Choose notes or transcript after Stop" }
+        return pasteEnabled ? delivery?.targetDescription ?? "Clipboard only" : "Clipboard only"
     }
 
     init(
         client: APIClient,
         synchronizer: CompletionSynchronizer,
-        clipboard: (any ClipboardWriting)? = nil,
         defaults: UserDefaults = .standard,
         recorder: (any QuickRecording)? = nil,
         fileManager: FileManager = .default,
         streamConnector: (any DictationStreamConnecting)? = nil,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        recoveryDirectory: URL? = nil
     ) {
         self.now = now
         self.client = client
         self.synchronizer = synchronizer
-        self.clipboard = clipboard ?? SystemClipboard()
         self.defaults = defaults
         self.fileManager = fileManager
         self.recorder = recorder ?? QuickRecordingEngine(directory: Self.recordingDirectory)
         self.streamConnector = streamConnector
+        self.notesStore = MeetingNotesStore(defaults: defaults, now: now)
+        self.recovery = RecordingRecovery(directory: recoveryDirectory ?? Self.recordingDirectory.appending(path: "Recovery"))
         meetingHelperEnabled = QuickTranscriptionDefaults.shouldUseMeetingHelper(in: defaults)
+        localRecordings = recovery.load { [weak self] error in self?.show(error) }
+        notesChanges = notesStore.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        synchronizer.onRemoveTranscript = { [weak self] id in
+            self?.notesStore.remove(id: id)
+            if self?.deliveredID == id { self?.dismissDelivery() }
+        }
+        synchronizer.onSignOut = { [weak self] in
+            guard let self else { return }
+            self.notesStore.removeAll()
+            self.dismissDelivery()
+            self.stream?.cancel()
+            self.meeting?.cancel()
+            self.meeting = nil
+            for session in self.finishingMeetings.values { session.cancel() }
+            self.finishingMeetings.removeAll()
+        }
+    }
+
+    func toggleRecording() async {
+        switch captureState {
+        case .idle: await startListening()
+        case .starting: await cancelListening()
+        case .listening: await stopListening()
+        case .stopping: break
+        }
     }
 
     func startListening() async {
         guard captureState == .idle else { return }
-        synchronizer.prepareImmediateDelivery()
+        dismissDelivery()
+        dismissError()
+        foregroundID = nil
+        guard !synchronizer.requiresSignIn else {
+            errorTitle = "Sign in to transcribe"
+            lastError = "Sign in with Microsoft before starting a recording."
+            return
+        }
         let captureID = UUID()
         self.captureID = captureID
-        recordingDuration = 0
-        level = 0.04
-        resetMeetingHelper()
+        captureGeneration = synchronizer.accountGeneration
         captureState = .starting
-        lastError = nil
+        delivery = synchronizer.prepareImmediateDelivery()
+        let meeting = MeetingSession(client: client, now: now)
+        meeting.setEnabled(meetingHelperEnabled)
+        self.meeting = meeting
+        meetingChanges = meeting.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         let stream = startStream()
         do {
             try await recorder.start(
                 meterChanged: { [weak self] reading in
                     guard let self, self.captureID == captureID, self.captureState == .listening else { return }
-                    self.level = reading.level
+                    self.level = reading.isInterrupted ? 0.04 : reading.level
                     self.recordingDuration = reading.duration
+                    self.isMicrophoneInterrupted = reading.isInterrupted
+                    self.audioIncomplete = reading.audioIncomplete
                 },
                 audioCaptured: { pcm in stream?.append(pcm) }
             )
-            guard self.captureID == captureID else {
-                stream?.cancel()
-                return
-            }
+            guard self.captureID == captureID else { return }
             captureState = .listening
         } catch {
-            stream?.cancel()
             guard self.captureID == captureID else { return }
-            self.captureID = nil
-            endLiveText()
-            captureState = .idle
-            report(error)
+            abandonCapture()
+            show(error)
+        }
+    }
+
+    func resumeMicrophone() async {
+        guard captureState == .listening, isMicrophoneInterrupted else { return }
+        let id = captureID
+        do {
+            try await recorder.resume()
+        } catch {
+            guard captureID == id else { return }
+            logger.error("Microphone recovery failed: \(error.localizedDescription, privacy: .private)")
+            isMicrophoneInterrupted = true
         }
     }
 
     func stopListening() async {
-        guard captureState == .listening else { return }
+        guard captureState == .listening, let delivery else { return }
+        captureState = .stopping
+        let refine = QuickTranscriptionDefaults.shouldRefine(in: defaults)
+        let instructions = refine ? defaults.string(forKey: QuickTranscriptionDefaults.refinementInstructions) ?? "" : ""
+        let paste = pasteEnabled
+        let meeting = meetingHelperEnabled ? self.meeting : nil
         let stream = self.stream
         do {
-            let recording = try await recorder.stop()
-            captureID = nil
-            submitMeetingAnalysis(force: true)
-            endLiveText()
-            captureState = .idle
-            level = 0.04
-            recordingDuration = 0
-            let refine = QuickTranscriptionDefaults.shouldRefine(in: defaults)
-            let refinementInstructions = refine
-                ? defaults.string(forKey: QuickTranscriptionDefaults.refinementInstructions) ?? ""
-                : ""
-            activeTranscriptions += 1
-            processingPhases[recording.sessionID] = .transcribing
-            if refine {
-                refinementRequests.insert(recording.sessionID)
+            let result = try await recorder.stop()
+            let record = LocalRecording(
+                id: result.sessionID, fileURL: result.fileURL, createdAt: now(),
+                durationMilliseconds: result.durationMilliseconds, refine: refine,
+                instructions: instructions, audioIncomplete: result.audioIncomplete
+            )
+            resetCapture()
+            foregroundID = record.id
+            guard captureGeneration == synchronizer.accountGeneration else {
+                stream?.cancel()
+                synchronizer.endCapture(delivery)
+                retain(record, error: EntraCredentialProvider.Error.signInRequired)
+                return
             }
-            Task { [weak self] in
-                guard let self else {
-                    stream?.cancel()
-                    return
-                }
-                await self.transcribe(
-                    recording,
-                    stream: stream,
-                    refine: refine,
-                    refinementInstructions: refinementInstructions
-                )
-            }
+            if let meeting { finishingMeetings[record.id] = meeting }
+            submit(record, stream: stream, delivery: delivery, paste: paste, meeting: meeting)
         } catch {
-            stream?.cancel()
-            captureID = nil
-            endLiveText()
-            captureState = .idle
-            level = 0.04
-            recordingDuration = 0
-            report(error)
+            abandonCapture()
+            show(error)
         }
     }
 
     func cancelListening() async {
-        guard captureState != .idle else { return }
+        guard captureState == .listening || captureState == .starting else { return }
+        captureState = .stopping
         captureID = nil
         stream?.cancel()
-        cancelMeetingAnalysis()
-        endLiveText()
-        do {
-            try await recorder.cancel()
-        } catch {
-            report(error)
-        }
-        captureState = .idle
+        do { try await recorder.cancel() }
+        catch { show(error) }
+        abandonCapture()
+    }
+
+    private func abandonCapture() {
+        stream?.cancel()
+        meeting?.cancel()
+        if let delivery { synchronizer.endCapture(delivery) }
+        resetCapture()
+    }
+
+    private func resetCapture() {
+        captureID = nil
+        delivery = nil
+        meetingChanges = nil
+        meeting = nil
+        stream = nil
+        streamTasks.forEach { $0.cancel() }
+        streamTasks.removeAll()
+        liveText = ""
+        confirmedText = ""
+        isLiveTranscriptionActive = false
+        isReconnecting = false
+        isMicrophoneInterrupted = false
+        audioIncomplete = false
         level = 0.04
         recordingDuration = 0
-    }
-
-    func dismissError() {
-        lastError = nil
-    }
-
-    func show(_ error: any Error) {
-        report(error)
+        captureState = .idle
     }
 
     func setMeetingHelperEnabled(_ enabled: Bool) {
         meetingHelperEnabled = enabled
         defaults.set(enabled, forKey: QuickTranscriptionDefaults.meetingHelper)
-        if enabled {
-            submitMeetingAnalysis(force: false)
-        } else {
-            cancelMeetingAnalysis(clearInsights: false)
-        }
+        meeting?.setEnabled(enabled)
     }
 
-    func markMeetingInsightsSeen() {
-        unreadMeetingInsights = 0
-    }
+    func markMeetingInsightSeen(id: String) { meeting?.markSeen(id: id) }
+    func deleteMeetingInsight(id: String) { meeting?.delete(id: id) }
+    func undoMeetingDeletion() { meeting?.undoDeletion() }
 
     func copyMeetingInsightsAsMarkdown() {
         let markdown = MeetingInsightsMarkdown.render(meetingInsights)
         guard !markdown.isEmpty else { return }
-        clipboard.copy(markdown)
+        synchronizer.copyText(markdown)
     }
 
-    func deleteMeetingInsight(id: String) {
-        meetingLedger.delete(id: id)
-        meetingInsights = meetingLedger.items
-        highlightedMeetingInsightIDs.remove(id)
-        unreadMeetingInsights = min(unreadMeetingInsights, meetingInsights.count)
+    func copyNotes(for transcript: Transcript) -> Bool {
+        guard let notes = notesStore.notes(for: transcript), !notes.items.isEmpty else { return false }
+        return synchronizer.copyText(notes.markdown)
     }
 
-    /// Starts live dictation for a new recording when it is enabled and available.
+    func copyOriginal(_ recording: LocalRecording) -> Bool {
+        guard let text = recording.confirmedText else { return false }
+        return synchronizer.copyText(text)
+    }
+
     private func startStream() -> DictationStreamSession? {
-        guard let streamConnector, QuickTranscriptionDefaults.shouldTranscribeLive(in: defaults) else {
-            return nil
-        }
+        guard let streamConnector, QuickTranscriptionDefaults.shouldTranscribeLive(in: defaults) else { return nil }
         let stream = DictationStreamSession(connector: streamConnector)
         self.stream = stream
         isLiveTranscriptionActive = true
-        liveTextTask = Task { [weak self] in
-            for await text in stream.updates {
+        streamTasks = [
+            Task { [weak self] in
+                for await text in stream.updates {
+                    guard let self, self.stream === stream else { return }
+                    self.liveText = text
+                }
                 guard let self, self.stream === stream else { return }
-                self.liveText = text
+                self.isLiveTranscriptionActive = false
+                self.isReconnecting = false
+                self.liveText = self.confirmedText
+            },
+            Task { [weak self] in
+                for await text in stream.confirmedUpdates {
+                    guard let self, self.stream === stream else { return }
+                    self.confirmedText = text
+                    if !self.isLiveTranscriptionActive { self.liveText = text }
+                    self.meeting?.ingest(text)
+                }
+            },
+            Task { [weak self] in
+                for await reconnecting in stream.reconnecting {
+                    guard let self, self.stream === stream, self.isLiveTranscriptionActive else { return }
+                    self.isReconnecting = reconnecting
+                }
             }
-            // Updates end mid-recording only when live dictation failed for good; stopping then uploads
-            // the audio, so the HUD returns to its recording-only layout.
-            guard let self, self.stream === stream else { return }
-            self.liveText = ""
-            self.isLiveTranscriptionActive = false
-        }
-        confirmedTextTask = Task { [weak self] in
-            for await text in stream.confirmedUpdates {
-                guard let self, self.stream === stream else { return }
-                // Collected even while the helper is off, so turning it on mid-meeting has context.
-                self.meetingWindow.ingest(confirmedText: text, now: self.now())
-                self.submitMeetingAnalysis(force: false)
-            }
-        }
+        ]
         stream.start()
         return stream
     }
 
-    private func endLiveText() {
-        stream = nil
-        liveTextTask?.cancel()
-        liveTextTask = nil
-        confirmedTextTask?.cancel()
-        confirmedTextTask = nil
-        liveText = ""
-        isLiveTranscriptionActive = false
-    }
-
-    private func resetMeetingHelper() {
-        cancelMeetingAnalysis()
-        meetingWindow = MeetingTranscriptWindow()
-    }
-
-    /// Stops pending analysis work. Uncommitted text stays pending, so it is analyzed again if the helper resumes.
-    private func cancelMeetingAnalysis(clearInsights: Bool = true) {
-        meetingAnalysisGeneration = UUID()
-        meetingAnalysisTask?.cancel()
-        meetingAnalysisTask = nil
-        meetingDueTask?.cancel()
-        meetingDueTask = nil
-        meetingFlushRequested = false
-        meetingHelperIsAnalyzing = false
-        meetingHelperError = nil
-        if clearInsights {
-            meetingLedger = MeetingLedger()
-            meetingInsights = []
-            unreadMeetingInsights = 0
-            meetingHighlightTask?.cancel()
-            highlightedMeetingInsightIDs = []
+    func signIn() async {
+        await synchronizer.signIn()
+        guard synchronizer.isSignedIn, synchronizer.lastError == nil else { return }
+        dismissError()
+        for index in localRecordings.indices where localRecordings[index].needsSignIn {
+            localRecordings[index].needsSignIn = false
         }
     }
 
-    /// Sends the next analysis when one is due. A forced flush, requested when recording stops, analyzes the
-    /// remaining text as soon as any running analysis finishes.
-    private func submitMeetingAnalysis(force: Bool) {
-        if force { meetingFlushRequested = true }
-        guard meetingAnalysisTask == nil,
-              meetingHelperEnabled,
-              isLiveTranscriptionActive || meetingFlushRequested
-        else { return }
-        let flush = meetingFlushRequested
-        meetingFlushRequested = false
-        meetingDueTask?.cancel()
-        meetingDueTask = nil
-        guard let snapshot = meetingWindow.nextSnapshot(now: now(), force: flush) else {
-            scheduleMeetingAnalysisWhenDue()
-            return
+    func showLastRecording() {
+        if let lastRecording { NSWorkspace.shared.activateFileViewerSelecting([lastRecording.fileURL]) }
+    }
+
+    func retryLastFailure() async {
+        if let lastRecording { await retry(lastRecording) }
+    }
+
+    func retry(_ recording: LocalRecording) async {
+        guard recording.canRetry, processingPhases[recording.id] == nil,
+              localRecordings.contains(where: { $0.id == recording.id }) else { return }
+        if recording.needsSignIn || synchronizer.requiresSignIn {
+            await signIn()
+            guard synchronizer.isSignedIn, synchronizer.lastError == nil else { return }
         }
-        let request = MeetingAnalysisRequest(
-            digest: snapshot.digest,
-            expiredTranscript: snapshot.expiredTranscript,
-            transcript: snapshot.transcript,
-            newTranscript: snapshot.newTranscript,
-            items: meetingLedger.requestItems,
-            dismissed: meetingLedger.dismissed
-        )
-        let generation = meetingAnalysisGeneration
-        meetingHelperIsAnalyzing = true
-        meetingAnalysisTask = Task { [weak self] in
-            guard let self else { return }
-            let analysis: MeetingAnalysis
-            do {
-                analysis = try await client.analyzeMeeting(request)
-            } catch {
-                guard !Task.isCancelled, generation == meetingAnalysisGeneration else { return }
-                meetingAnalysisTask = nil
-                meetingHelperIsAnalyzing = false
-                meetingHelperError = error.localizedDescription
-                logger.error("Meeting helper analysis failed: \(error.localizedDescription, privacy: .private)")
+        guard processingPhases[recording.id] == nil,
+              localRecordings.contains(where: { $0.id == recording.id && $0.canRetry }) else { return }
+        if captureState == .idle {
+            dismissError()
+            dismissDelivery()
+            foregroundID = recording.id
+        }
+        submit(recording, stream: nil, delivery: nil, paste: false, meeting: nil)
+    }
+
+    func isProcessing(_ id: UUID) -> Bool { processingPhases[id] != nil }
+
+    private func submit(
+        _ recording: LocalRecording, stream: DictationStreamSession?, delivery: ImmediateDelivery?,
+        paste: Bool, meeting: MeetingSession?
+    ) {
+        let generation = synchronizer.accountGeneration
+        synchronizer.beginProcessing(sessionID: recording.id)
+        if let meeting { notesStore.stage(meeting.insights, sessionID: recording.id) }
+        if delivery != nil { checkpoint(recording) }
+        processingPhases[recording.id] = stream == nil ? .transcribing : .finishing
+        if recording.refine { refinementRequests.insert(recording.id) }
+        Task {
+            defer {
+                synchronizer.finishProcessing(delivery)
+                processingPhases.removeValue(forKey: recording.id)
+                refinementRequests.remove(recording.id)
+            }
+            var job = recording
+            if let stream, let text = await stream.finish(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                job.confirmedText = text
+                checkpoint(job)
+            }
+            guard generation == synchronizer.accountGeneration else {
+                retain(job, error: EntraCredentialProvider.Error.signInRequired)
                 return
             }
-            guard !Task.isCancelled, generation == meetingAnalysisGeneration else { return }
-            meetingAnalysisTask = nil
-            meetingHelperIsAnalyzing = false
-            meetingHelperError = nil
-            meetingWindow.commit(snapshot, digest: analysis.digest)
-            applyMeetingOperations(analysis.operations)
-            submitMeetingAnalysis(force: false)
-        }
-    }
-
-    /// Re-checks pending text once it is due by time, so speech followed by silence is still analyzed.
-    private func scheduleMeetingAnalysisWhenDue() {
-        guard isLiveTranscriptionActive, let delay = meetingWindow.secondsUntilDue(now: now()) else { return }
-        meetingDueTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(max(delay, 1)))
-            guard !Task.isCancelled, let self else { return }
-            meetingDueTask = nil
-            submitMeetingAnalysis(force: false)
-        }
-    }
-
-    private func applyMeetingOperations(_ operations: [MeetingOperation]) {
-        let changed = meetingLedger.apply(operations)
-        guard !changed.isEmpty else { return }
-        meetingInsights = meetingLedger.items
-        unreadMeetingInsights += changed.count
-        highlightedMeetingInsightIDs.formUnion(changed)
-        meetingHighlightTask?.cancel()
-        meetingHighlightTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
-            self?.highlightedMeetingInsightIDs = []
-        }
-    }
-
-    private func transcribe(
-        _ recording: QuickRecordingEngine.Result,
-        stream: DictationStreamSession?,
-        refine: Bool,
-        refinementInstructions: String
-    ) async {
-        let phaseMonitor = refine
-            ? Task { [weak self] in
-                await self?.monitorProcessingPhase(sessionID: recording.sessionID)
+            if let meeting {
+                let text = job.confirmedText
+                Task {
+                    defer { finishingMeetings.removeValue(forKey: recording.id) }
+                    let notes = await meeting.finish(confirmedText: text)
+                    guard synchronizer.accountGeneration == generation else { return }
+                    notesStore.finish(notes, sessionID: recording.id)
+                }
             }
-            : nil
-        defer {
-            phaseMonitor?.cancel()
-            activeTranscriptions -= 1
-            processingPhases.removeValue(forKey: recording.sessionID)
-            refinementRequests.remove(recording.sessionID)
+            if job.confirmedText == nil { processingPhases[job.id] = .transcribing }
+            do {
+                guard job.canRetry else { throw RecordingFailure.incomplete }
+                let transcript = try await transcribe(job, retrying: delivery == nil)
+                guard generation == synchronizer.accountGeneration else {
+                    throw EntraCredentialProvider.Error.signInRequired
+                }
+                let message = await synchronizer.receiveImmediate(
+                    transcript, delivery: meeting == nil ? delivery : nil, paste: paste
+                )
+                if synchronizer.accountGeneration == generation,
+                   synchronizer.history.contains(where: { $0.id == transcript.id }) {
+                    notesStore.attach(sessionID: job.id, to: transcript)
+                    if foregroundID == job.id, let message {
+                        presentDelivery(message, transcript: transcript)
+                    }
+                } else {
+                    finishingMeetings.removeValue(forKey: job.id)?.cancel()
+                    notesStore.remove(id: job.id)
+                }
+                cleanup(job)
+            } catch {
+                if synchronizer.accountGeneration == generation { synchronizer.recordAuthenticationFailure(error) }
+                retain(job, error: error)
+            }
         }
-        do {
-            let transcript: Transcript
-            // Streamed text skips the audio upload; anything else falls back to batch transcription.
-            if let text = await stream?.finish(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    }
+
+    private func checkpoint(_ recording: LocalRecording) {
+        // A full disk can break the backup and metadata, but confirmed live text is still usable.
+        do { try recovery.save(recording) }
+        catch { logger.error("Retry metadata unavailable: \(error.localizedDescription, privacy: .private)") }
+    }
+
+    private func transcribe(_ job: LocalRecording, retrying: Bool) async throws -> Transcript {
+        let transcript: Transcript
+        if retrying, let saved = try await client.recoveredTranscript(for: job.id) {
+            transcript = saved
+        } else {
+            let monitor = job.refine ? Task { await monitorProcessingPhase(sessionID: job.id) } : nil
+            defer { monitor?.cancel() }
+            if let text = job.confirmedText {
                 transcript = try await client.createDictationTranscript(
-                    sessionID: recording.sessionID,
-                    text: text,
-                    refine: refine,
-                    customRefinementInstructions: refinementInstructions
+                    sessionID: job.id, text: text, refine: job.refine, customRefinementInstructions: job.instructions
                 )
             } else {
                 transcript = try await client.transcribeImmediately(
-                    sessionID: recording.sessionID,
-                    audioURL: recording.fileURL,
-                    durationMilliseconds: recording.durationMilliseconds,
-                    refine: refine,
-                    customRefinementInstructions: refinementInstructions
+                    sessionID: job.id, audioURL: job.fileURL, durationMilliseconds: job.durationMilliseconds,
+                    refine: job.refine, customRefinementInstructions: job.instructions
                 )
             }
-            if refine && transcript.refined != true {
-                throw RefinementConfirmationError()
-            }
-            await synchronizer.receiveImmediate(transcript)
-            do {
-                try fileManager.removeItem(at: recording.fileURL)
-            } catch {
-                report(QuickRecordingEngine.RecordingError.cleanupFailed(
-                    fileURL: recording.fileURL, underlying: error
-                ))
-            }
-        } catch {
-            report(error, retainedAudioURL: recording.fileURL)
         }
+        if job.refine && transcript.refined != true { throw RecordingFailure.unconfirmed }
+        return transcript
     }
 
-    private struct RefinementConfirmationError: LocalizedError {
+    private enum RecordingFailure: LocalizedError {
+        case incomplete, unconfirmed
         var errorDescription: String? {
-            "The backend did not confirm the requested refinement."
+            switch self {
+            case .incomplete: "The audio file is incomplete and live dictation could not confirm the full text."
+            case .unconfirmed: "The backend did not confirm the requested refinement."
+            }
         }
     }
 
@@ -457,9 +483,10 @@ final class TranscriptionController: ObservableObject {
         while !Task.isCancelled {
             do {
                 let session = try await client.recordingSession(id: sessionID)
+                guard !Task.isCancelled else { return }
                 if session.status == .refining {
-                    guard processingPhases[sessionID] != nil else { return }
                     processingPhases[sessionID] = .refining
+                    return
                 } else if session.status == .completed || session.status == .failed {
                     return
                 }
@@ -468,20 +495,96 @@ final class TranscriptionController: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
+                logger.debug("Phase update unavailable: \(error.localizedDescription, privacy: .private)")
                 return
             }
-            do {
-                try await Task.sleep(for: .milliseconds(250))
-            } catch {
-                return
-            }
+            try? await Task.sleep(for: .milliseconds(250))
         }
     }
 
-    private func report(_ error: any Error, retainedAudioURL: URL? = nil) {
-        let message = error.localizedDescription
-            + (retainedAudioURL.map { "\nAudio saved at: \($0.path)" } ?? "")
-        lastError = message
-        logger.error("Quick transcription failed: \(message, privacy: .private)")
+    func removeLocalRecording(_ recording: LocalRecording) {
+        guard !isProcessing(recording.id), localRecordings.contains(where: { $0.id == recording.id }) else { return }
+        if lastRecording?.id == recording.id { dismissError() }
+        do {
+            if recording.hasAudio { try fileManager.trashItem(at: recording.fileURL, resultingItemURL: nil) }
+            try recovery.remove(recording.id)
+            finishingMeetings.removeValue(forKey: recording.id)?.cancel()
+            notesStore.remove(id: recording.id)
+            localRecordings.removeAll { $0.id == recording.id }
+        } catch {
+            retain(recording, error: error)
+        }
+    }
+
+    private func cleanup(_ recording: LocalRecording) {
+        do {
+            if fileManager.fileExists(atPath: recording.fileURL.path) {
+                try fileManager.removeItem(at: recording.fileURL)
+            }
+            try recovery.remove(recording.id)
+            localRecordings.removeAll { $0.id == recording.id }
+        } catch {
+            var job = recording
+            job.cleanupOnly = true
+            job.confirmedText = nil
+            retain(job, error: QuickRecordingEngine.RecordingError.cleanupFailed(fileURL: job.fileURL, underlying: error))
+        }
+    }
+
+    private func retain(_ recording: LocalRecording, error: Error) {
+        var job = recording
+        job.needsSignIn = false
+        if case EntraCredentialProvider.Error.signInRequired = error { job.needsSignIn = true }
+        if case APIClient.Error.server(status: 401, detail: _) = error { job.needsSignIn = true }
+        job.failure = error.localizedDescription
+        do { try recovery.save(job) }
+        catch { job.failure = "\(job.failure ?? "")\nCould not save retry details: \(error.localizedDescription)" }
+        localRecordings.removeAll { $0.id == job.id }
+        localRecordings.insert(job, at: 0)
+        logger.error("Recording needs attention: \(job.failure ?? "", privacy: .private)")
+        guard foregroundID == job.id, captureState == .idle else { return }
+        dismissDelivery()
+        lastRecording = job
+        errorTitle = job.title
+        let location = job.cleanupOnly || !job.hasAudio
+            ? "" : "\n\(job.audioIncomplete ? "Partial audio" : "Audio saved at"): \(job.fileURL.path)"
+        lastError = (job.failure ?? job.title) + location
+    }
+
+    func show(_ error: Error) {
+        if case QuickRecordingEngine.RecordingError.microphoneDenied = error {
+            isMicrophoneDenied = true
+            errorTitle = "Microphone access required"
+        }
+        lastError = error.localizedDescription
+        logger.error("Recording failed: \(error.localizedDescription, privacy: .private)")
+    }
+
+    func dismissError() {
+        lastRecording = nil
+        isMicrophoneDenied = false
+        errorTitle = "Recording issue"
+        lastError = nil
+    }
+
+    private func presentDelivery(_ message: DeliveryFeedback, transcript: Transcript) {
+        dismissDelivery()
+        deliveredID = message == .history ? transcript.id : nil
+        deliveryMessage = message.rawValue
+        messageTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { self?.dismissDelivery() }
+        }
+    }
+
+    func copyDelivery() {
+        guard let transcript = synchronizer.history.first(where: { $0.id == deliveredID }) else { return }
+        if synchronizer.copy(transcript) { dismissDelivery() }
+    }
+
+    func dismissDelivery() {
+        messageTask?.cancel()
+        deliveredID = nil
+        deliveryMessage = nil
     }
 }

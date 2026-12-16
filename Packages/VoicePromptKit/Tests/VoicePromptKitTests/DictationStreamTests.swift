@@ -17,7 +17,7 @@ private struct FailingCredentials: CredentialProvider {
 /// Mimics the backend relay: confirms each commit with text naming its `byte_end` and answers `finish` with `done`.
 private final class FakeRelay: DictationStreamConnecting, @unchecked Sendable {
     private let lock = NSLock()
-    private var rejections: [DictationStreamError]
+    private var rejections: [DictationStreamError?]
     private var dropAfterConfirmations: [Int?]
     private var starts: [Int] = []
     private var controls: [DictationStreamControl] = []
@@ -26,7 +26,7 @@ private final class FakeRelay: DictationStreamConnecting, @unchecked Sendable {
     let emitsHypotheses: Bool
 
     init(
-        rejections: [DictationStreamError] = [],
+        rejections: [DictationStreamError?] = [],
         dropAfterConfirmations: [Int?] = [],
         answersFinish: Bool = true,
         emitsHypotheses: Bool = false
@@ -48,7 +48,7 @@ private final class FakeRelay: DictationStreamConnecting, @unchecked Sendable {
     func connect(language: String, startByte: Int) async throws -> any DictationStreamTransport {
         try lock.withLock {
             starts.append(startByte)
-            if !rejections.isEmpty { throw rejections.removeFirst() }
+            if !rejections.isEmpty, let error = rejections.removeFirst() { throw error }
             let drop = dropAfterConfirmations.isEmpty ? nil : dropAfterConfirmations.removeFirst()
             return FakeTransport(relay: self, start: startByte, dropAfterConfirmations: drop)
         }
@@ -336,6 +336,20 @@ private func waitUntil(_ condition: () -> Bool) async throws {
         #expect(relay.receivedAudio(length: audio.count) == [UInt8](audio))
     }
 
+    @Test func finalConfirmationSurvivesADisconnectBeforeDone() async {
+        let relay = FakeRelay(dropAfterConfirmations: [1])
+        var configuration = fastConfiguration()
+        configuration.reconnectDelay = .seconds(10)
+        let session = DictationStreamSession(connector: relay, configuration: configuration)
+        session.start()
+        session.append(pcm(seconds: 0.5, amplitude: 2_000))
+
+        #expect(await session.finish(idleTimeout: .seconds(1)) == "to16000")
+        let confirmed = await session.confirmedUpdates.first { _ in true }
+        #expect(confirmed == "to16000")
+        #expect(await session.reconnecting.first { _ in true } == nil)
+    }
+
     @Test func retriesTransientRejections() async throws {
         let relay = FakeRelay(rejections: [.rejected(code: "too_many_requests"), .rejected(code: "stream_failed")])
         let session = DictationStreamSession(connector: relay, configuration: fastConfiguration())
@@ -343,6 +357,8 @@ private func waitUntil(_ condition: () -> Bool) async throws {
         session.append(pcm(seconds: 1, amplitude: 2_000))
 
         #expect(await session.finish() == "to32000")
+        let transitions = await session.reconnecting.reduce(into: [Bool]()) { $0.append($1) }
+        #expect(transitions == [true, false])
         #expect(relay.startBytes == [0, 0, 0])
     }
 
@@ -359,6 +375,22 @@ private func waitUntil(_ condition: () -> Bool) async throws {
         #expect(relay.startBytes == [0])
     }
 
+    @Test(arguments: [false, true])
+    func permanentFailurePreservesOnlyACompleteTranscript(moreAudio: Bool) async {
+        let relay = FakeRelay(rejections: [nil, .rejected(code: "unavailable")], dropAfterConfirmations: [1])
+        var configuration = fastConfiguration()
+        configuration.maximumCommitBytes = DictationStreamSession.bytesPerSecond
+        let session = DictationStreamSession(connector: relay, configuration: configuration)
+        session.start()
+        session.append(pcm(seconds: 1, amplitude: 2_000))
+        let transitions = await session.reconnecting.reduce(into: [Bool]()) { $0.append($1) }
+        #expect(transitions == [true])
+        if moreAudio { session.append(pcm(seconds: 0.1, amplitude: 2_000)) }
+
+        let transcript = await session.finish()
+        #expect(transcript == (moreAudio ? nil : "to32000"))
+    }
+
     @Test func unansweredFinishGivesUpAfterTheIdleTimeout() async throws {
         let relay = FakeRelay(answersFinish: false)
         let session = DictationStreamSession(connector: relay, configuration: fastConfiguration())
@@ -367,6 +399,18 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 
         #expect(await session.finish(idleTimeout: .milliseconds(200)) == nil)
         #expect(relay.recordedControls == [.finish])
+    }
+
+    @Test func unansweredFinishKeepsTextOnlyWhenAllCapturedAudioWasConfirmed() async throws {
+        let relay = FakeRelay(answersFinish: false)
+        var configuration = fastConfiguration()
+        configuration.maximumCommitBytes = DictationStreamSession.bytesPerSecond
+        let session = DictationStreamSession(connector: relay, configuration: configuration)
+        session.start()
+        session.append(pcm(seconds: 1, amplitude: 2_000))
+        try await waitUntil { relay.recordedControls.contains(.commit) }
+
+        #expect(await session.finish(idleTimeout: .milliseconds(200)) == "to32000")
     }
 
     @Test func bufferLimitFailsTheSession() async throws {

@@ -45,6 +45,11 @@ public final class DictationStreamSession: @unchecked Sendable {
     /// Stable text confirmed by the streaming service; excludes provisional hypotheses.
     public let confirmedUpdates: AsyncStream<String>
     private let confirmedContinuation: AsyncStream<String>.Continuation
+    /// `true` while retrying a failed connection, `false` when the relay is ready again.
+    /// Ends with `updates`; the initial connection and routine rollovers are not outages.
+    public let reconnecting: AsyncStream<Bool>
+    private let reconnectingContinuation: AsyncStream<Bool>.Continuation
+    private var isReconnecting = false
     private let connector: any DictationStreamConnecting
     private let configuration: Configuration
     private let lock = NSLock()
@@ -66,6 +71,9 @@ public final class DictationStreamSession: @unchecked Sendable {
         (confirmedUpdates, confirmedContinuation) = AsyncStream.makeStream(
             of: String.self, bufferingPolicy: .bufferingNewest(1)
         )
+        (reconnecting, reconnectingContinuation) = AsyncStream.makeStream(
+            of: Bool.self, bufferingPolicy: .bufferingNewest(2)
+        )
         self.connector = connector
         self.configuration = configuration
     }
@@ -81,20 +89,22 @@ public final class DictationStreamSession: @unchecked Sendable {
     public func append(_ pcm: Data) {
         guard !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return }
         lock.withLock {
-            guard !captureComplete, !overflowed, outcome == nil else { return }
+            guard !captureComplete else { return }
+            // Capture can outlive the transport. Never mistake a confirmed prefix for all the audio.
+            capturedBytes += pcm.count
+            guard !overflowed, outcome == nil else { return }
             guard pending.count + pcm.count <= configuration.maximumBufferedBytes else {
                 overflowed = true
                 return
             }
             pending.append(contentsOf: pcm)
-            capturedBytes += pcm.count
         }
     }
 
     /// Ends capture and waits for the server to confirm all audio.
     ///
-    /// Returns the confirmed transcript, or `nil` when streaming failed, made no progress for
-    /// `idleTimeout`, or did not finish within `maximumWait`; the caller then falls back to batch.
+    /// Returns the transcript if every byte was confirmed, even when the relay lost its final `done`.
+    /// Falls back to `nil` on failure, `idleTimeout` without progress or `maximumWait` with audio missing.
     public func finish(
         idleTimeout: Duration = .seconds(10),
         maximumWait: Duration = .seconds(90)
@@ -112,10 +122,14 @@ public final class DictationStreamSession: @unchecked Sendable {
         var progressAt = begin
         var progress = -1
         while true {
-            let (result, confirmed) = lock.withLock { (outcome, confirmedBytes) }
+            let (result, confirmed, completeText) = lock.withLock {
+                let complete = confirmedBytes > 0 && confirmedBytes == capturedBytes
+                return (outcome, confirmedBytes, complete ? assembler.confirmedText : nil)
+            }
             switch result {
             case .completed(let text): return text
-            case .failed: return nil
+            case .failed(.cancelled): return nil
+            case .failed: return completeText
             case nil: break
             }
             let now = clock.now
@@ -124,8 +138,9 @@ public final class DictationStreamSession: @unchecked Sendable {
                 progressAt = now
             }
             if Task.isCancelled || now - progressAt >= idleTimeout || now - begin >= maximumWait {
-                cancel()
-                return nil
+                let text = Task.isCancelled ? nil : completeText
+                stop(with: text.map(Outcome.completed) ?? .failed(.cancelled))
+                return text
             }
             try? await Task.sleep(for: .milliseconds(20))
         }
@@ -133,27 +148,28 @@ public final class DictationStreamSession: @unchecked Sendable {
 
     /// Stops streaming immediately and discards buffered audio.
     public func cancel() {
+        stop(with: .failed(.cancelled))
+    }
+
+    private func stop(with result: Outcome) {
         let task = lock.withLock { () -> Task<Void, Never>? in
-            if outcome == nil { outcome = .failed(.cancelled) }
+            if outcome == nil { outcome = result }
             captureComplete = true
             return runner
         }
         task?.cancel()
+        finishUpdates()
+    }
+
+    private func finishUpdates() {
         continuation.finish()
         confirmedContinuation.finish()
+        reconnectingContinuation.finish()
     }
 
     private func run() async {
         while !Task.isCancelled {
-            let settled = lock.withLock { () -> Outcome? in
-                if let outcome { return outcome }
-                if overflowed { return .failed(.bufferLimitExceeded) }
-                if captureComplete && confirmedBytes == capturedBytes {
-                    return .completed(assembler.confirmedText)
-                }
-                return nil
-            }
-            if let settled {
+            if let settled = settledOutcome() {
                 settle(settled)
                 return
             }
@@ -163,15 +179,35 @@ public final class DictationStreamSession: @unchecked Sendable {
                 lock.withLock { assembler.discardHypotheses() }
                 publish()
                 if Task.isCancelled { break }
+                // A disconnect can lose `done` after the last audio byte was already confirmed.
+                if let settled = settledOutcome() {
+                    settle(settled)
+                    return
+                }
                 let failure = error as? DictationStreamError ?? .connectionClosed
                 if failure.isPermanent {
                     settle(.failed(failure))
                     return
                 }
+                if !isReconnecting {
+                    isReconnecting = true
+                    reconnectingContinuation.yield(true)
+                }
                 try? await Task.sleep(for: configuration.reconnectDelay)
             }
         }
         settle(.failed(.cancelled))
+    }
+
+    private func settledOutcome() -> Outcome? {
+        lock.withLock {
+            if let outcome { return outcome }
+            if overflowed { return .failed(.bufferLimitExceeded) }
+            if captureComplete && confirmedBytes == capturedBytes {
+                return .completed(assembler.confirmedText)
+            }
+            return nil
+        }
     }
 
     private func settle(_ result: Outcome) {
@@ -180,8 +216,7 @@ public final class DictationStreamSession: @unchecked Sendable {
             pending = []
         }
         publish()
-        continuation.finish()
-        confirmedContinuation.finish()
+        finishUpdates()
     }
 
     private func publish() {
@@ -208,6 +243,10 @@ public final class DictationStreamSession: @unchecked Sendable {
         publish()
         let transport = try await connector.connect(language: configuration.language, startByte: start)
         defer { transport.close() }
+        if isReconnecting {
+            isReconnecting = false
+            reconnectingContinuation.yield(false)
+        }
         let drainTimeout = configuration.drainTimeout
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { try await self.pumpAudio(to: transport, from: start) }

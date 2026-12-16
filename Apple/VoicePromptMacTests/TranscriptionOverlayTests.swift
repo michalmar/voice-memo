@@ -8,33 +8,32 @@ struct TranscriptionOverlayTests {
     @Test func recordingsStartMinimizedAndRememberExpansionUntilTheNextRecording() {
         let presentation = TranscriptionOverlayPresentation()
         presentation.update(captureState: .starting, hasError: false)
-        #expect(!presentation.isMinimized)
+        #expect(presentation.isMinimized)
         presentation.update(captureState: .listening, hasError: false)
         #expect(presentation.isMinimized)
         presentation.setMinimized(false)
         presentation.update(captureState: .listening, hasError: false)
         #expect(!presentation.isMinimized)
-        presentation.setMinimized(true)
+        presentation.update(captureState: .stopping, hasError: false)
         #expect(presentation.isMinimized)
         presentation.update(captureState: .idle, hasError: false)
-        #expect(!presentation.isMinimized)
+        #expect(presentation.isMinimized)
         presentation.update(captureState: .listening, hasError: false)
         #expect(presentation.isMinimized)
     }
 
-    @Test func errorsAndProcessingCannotBeHiddenByMinimizing() {
+    @Test func unrelatedErrorsDoNotExpandOrPreventCollapsingTheCurrentRecording() {
         let presentation = TranscriptionOverlayPresentation()
         presentation.update(captureState: .listening, hasError: false)
         presentation.update(captureState: .listening, hasError: true)
+        #expect(presentation.isMinimized)
+        presentation.setMinimized(false)
         #expect(!presentation.isMinimized)
         presentation.setMinimized(true)
-        #expect(!presentation.isMinimized)
-        presentation.update(captureState: .idle, hasError: false)
-        presentation.setMinimized(true)
-        #expect(!presentation.isMinimized)
+        #expect(presentation.isMinimized)
     }
 
-    @Test func recordingsCanHideToTheMenuBarAndErrorsRestoreTheHUD() {
+    @Test func hidingAppliesToTheWholeRecordingIncludingProcessingButNotTheNextStart() {
         let presentation = TranscriptionOverlayPresentation()
         presentation.update(captureState: .listening, hasError: false)
         presentation.setHidden(true)
@@ -47,11 +46,14 @@ struct TranscriptionOverlayTests {
 
         presentation.setHidden(true)
         presentation.update(captureState: .listening, hasError: true)
-        #expect(!presentation.isHidden)
-        #expect(!presentation.isMinimized)
-
+        #expect(presentation.isHidden)
+        presentation.update(captureState: .stopping, hasError: false)
+        #expect(presentation.isHidden)
         presentation.update(captureState: .idle, hasError: false)
-        presentation.setHidden(true)
+        #expect(presentation.isHidden)
+        presentation.update(captureState: .idle, hasError: true)
+        #expect(presentation.isHidden)
+        presentation.update(captureState: .starting, hasError: false)
         #expect(!presentation.isHidden)
     }
 
@@ -61,7 +63,7 @@ struct TranscriptionOverlayTests {
         let minimized = TranscriptionOverlayLayout.frame(
             resizing: original, to: TranscriptionOverlayLayout.minimizedSize, within: screen
         )
-        #expect(minimized.size == NSSize(width: 300, height: 60))
+        #expect(minimized.size == NSSize(width: 440, height: 60))
         #expect(minimized.midX == original.midX)
         #expect(minimized.maxY == original.maxY)
         #expect(TranscriptionOverlayLayout.frame(
@@ -69,43 +71,38 @@ struct TranscriptionOverlayTests {
         ) == original)
     }
 
-    @Test func errorsUseABoundedExpandedSizeEvenWhenPreviouslyMinimized() {
-        for minimized in [true, false] {
-            #expect(TranscriptionOverlayLayout.size(isMinimized: minimized, hasError: true)
-                == TranscriptionOverlayLayout.errorSize)
-        }
-        #expect(TranscriptionOverlayLayout.size(isMinimized: true, hasError: false)
-            == TranscriptionOverlayLayout.minimizedSize)
-        #expect(TranscriptionOverlayLayout.size(isMinimized: false, hasError: false)
-            == TranscriptionOverlayLayout.expandedSize)
+    @Test func technicalDetailsOpenOnlyOnRequestAndDoNotCarryOverToAnotherRecording() {
+        let presentation = TranscriptionOverlayPresentation()
+        presentation.update(captureState: .idle, hasError: true)
+        let summary = TranscriptionOverlayLayout.size(isMinimized: presentation.isMinimized, hasError: true)
+        presentation.setMinimized(false)
+        let details = TranscriptionOverlayLayout.size(isMinimized: presentation.isMinimized, hasError: true)
+        #expect(details.height > summary.height)
+        #expect(details.width == summary.width)
+        presentation.update(captureState: .starting, hasError: false)
+        #expect(presentation.isMinimized)
     }
 
-    @Test func liveTranscriptionWidensTheHUDButErrorsTakePrecedence() {
-        #expect(TranscriptionOverlayLayout.size(isMinimized: true, hasError: false, isLive: true)
-            == TranscriptionOverlayLayout.liveMinimizedSize)
+    @Test func switchingLiveAndMeetingModesKeepsTheCompactHUDInPlace() {
+        let screen = NSRect(x: -1440, y: 24, width: 1440, height: 876)
+        let pill = NSRect(x: -440, y: 840, width: 440, height: 60)
+        for live in [true, false] {
+            for meeting in [true, false] {
+                let size = TranscriptionOverlayLayout.size(
+                    isMinimized: true, hasError: false, isLive: live, meetingHelperEnabled: meeting,
+                    preferredExpandedSize: NSSize(width: 800, height: 700)
+                )
+                #expect(TranscriptionOverlayLayout.frame(resizing: pill, to: size, within: screen) == pill)
+            }
+        }
         #expect(TranscriptionOverlayLayout.size(isMinimized: false, hasError: false, isLive: true)
             == TranscriptionOverlayLayout.liveExpandedSize)
-        for minimized in [true, false] {
-            #expect(TranscriptionOverlayLayout.size(isMinimized: minimized, hasError: true, isLive: true)
-                == TranscriptionOverlayLayout.errorSize)
-        }
-        #expect(TranscriptionOverlayLayout.liveMinimizedSize.height == TranscriptionOverlayLayout.minimizedSize.height)
         #expect(TranscriptionOverlayLayout.size(
             isMinimized: false, hasError: false, isLive: true, meetingHelperEnabled: true
         ) == TranscriptionOverlayLayout.meetingExpandedSize)
         #expect(TranscriptionOverlayLayout.size(
-            isMinimized: true, hasError: false, isLive: false, meetingHelperEnabled: true
-        ) == TranscriptionOverlayLayout.meetingMinimizedSize)
-
-        let screen = NSRect(x: -1440, y: 24, width: 1440, height: 876)
-        let minimizedSize = TranscriptionOverlayLayout.minimizedSize
-        let pill = NSRect(
-            origin: NSPoint(x: screen.maxX - minimizedSize.width, y: screen.maxY - minimizedSize.height),
-            size: minimizedSize
-        )
-        for size in [TranscriptionOverlayLayout.liveMinimizedSize, TranscriptionOverlayLayout.liveExpandedSize] {
-            #expect(screen.contains(TranscriptionOverlayLayout.frame(resizing: pill, to: size, within: screen)))
-        }
+            isMinimized: false, hasError: false, isLive: false, meetingHelperEnabled: true
+        ) == TranscriptionOverlayLayout.meetingExpandedSize)
     }
 
     @Test func refineHoverTextNamesLunaAndWhatStopWillDo() {
@@ -129,7 +126,7 @@ struct TranscriptionOverlayTests {
                     #expect(TranscriptionOverlayLayout.size(
                         isMinimized: minimized, hasError: true, isLive: live,
                         meetingHelperEnabled: meeting, preferredExpandedSize: preferred
-                    ) == TranscriptionOverlayLayout.errorSize)
+                    ) == TranscriptionOverlayLayout.size(isMinimized: minimized, hasError: true))
                 }
                 #expect(TranscriptionOverlayLayout.size(
                     isMinimized: true, hasError: false, isLive: live,
@@ -155,18 +152,13 @@ struct TranscriptionOverlayTests {
     }
 
     @Test func meetingHelperHoverTextExplainsAvailabilityAndPurpose() {
-        #expect(TranscriptionOverlay.meetingHelperHelp(isOn: false, isLiveAvailable: true)
-            == "Meeting helper is off.")
+        let before = TranscriptionOverlay.meetingHelperHelp(isOn: false, isLiveAvailable: true)
+        #expect(before.contains("manually instead of pasting"))
         let waiting = TranscriptionOverlay.meetingHelperHelp(isOn: true, isLiveAvailable: false)
         let active = TranscriptionOverlay.meetingHelperHelp(isOn: true, isLiveAvailable: true)
         #expect(waiting.contains("live transcription"))
+        #expect(waiting.contains("paused"))
         #expect(active.contains("decisions, actions, and open questions"))
-    }
-
-    @Test func hudShowsHoverTextWhileTheMenuBarAppIsInactive() throws {
-        // The test host launches the app, which creates the HUD panel.
-        let panel = try #require(NSApp.windows.first { $0.frameAutosaveName == "quick-transcription-overlay" })
-        #expect(panel.allowsToolTipsWhenApplicationIsInactive)
     }
 
     @Test func liveCaptionKeepsTheLatestWholeWordsWithinItsLimit() {
@@ -202,7 +194,7 @@ struct TranscriptionOverlayTests {
         )
         #expect(expanded.midX == original.midX)
         #expect(expanded.maxY == original.maxY)
-        #expect(expanded.size == NSSize(width: 366, height: 220))
+        #expect(expanded.size == TranscriptionOverlayLayout.errorSize)
         #expect(TranscriptionOverlayLayout.frame(
             resizing: expanded, to: TranscriptionOverlayLayout.expandedSize, within: screen
         ) == original)
@@ -227,6 +219,37 @@ struct TranscriptionOverlayTests {
                 #expect(screen.contains(frame))
             }
         }
+    }
+
+    @Test func readingEarlierWordsSurvivesUpdatesAndReturningToTheEndResumesFollowing() async throws {
+        let words = String(repeating: "This is a confirmed sentence. ", count: 100)
+        let host = NSHostingView(rootView: LiveTranscript(text: words).frame(width: 320, height: 100))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 100),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.contentView = host
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        let scroll = try #require(scrollView(in: host))
+        let document = try #require(scroll.documentView)
+        #expect(scroll.contentView.bounds.maxY >= document.bounds.maxY - 1)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 60))
+        try await Task.sleep(for: .milliseconds(100))
+        let position = scroll.contentView.bounds.minY
+        #expect(position < document.bounds.maxY - scroll.contentSize.height)
+        host.rootView = LiveTranscript(text: words + words).frame(width: 320, height: 100)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(scroll.contentView.bounds.minY == position)
+        document.scrollToVisible(NSRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1))
+        try await Task.sleep(for: .milliseconds(100))
+        host.rootView = LiveTranscript(text: words + words + words).frame(width: 320, height: 100)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(scroll.contentView.bounds.maxY >= document.bounds.maxY - 1)
     }
 
     @Test func longRecoveryErrorsAreScrollableAndExposeTheCompletePath() throws {
@@ -263,24 +286,22 @@ struct TranscriptionOverlayTests {
         Attachment.record(data, named: "recovery-error-scrolled-to-complete-path.png")
     }
 
-    @Test func waveformUsesMoreThinnerBarsWithBoundedAudioResponsiveHeights() {
-        #expect(SoundWaveform.barCount == 17)
-        #expect(SoundWaveform.barWidth == 2)
+    @Test func waveformFitsTheCompactDragHandleAndRespondsToAudio() {
         #expect(CGFloat(SoundWaveform.barCount) * SoundWaveform.barWidth
-            + CGFloat(SoundWaveform.barCount - 1) * SoundWaveform.barSpacing <= 70)
+            + CGFloat(SoundWaveform.barCount - 1) * SoundWaveform.barSpacing <= 28)
         for time in stride(from: 0.0, through: 2.0, by: 1.0 / 30) {
             for index in 0..<SoundWaveform.barCount {
                 let quiet = SoundWaveform.height(for: index, level: 0.04, time: time, reduceMotion: false)
                 let loud = SoundWaveform.height(for: index, level: 1, time: time, reduceMotion: false)
                 #expect((3...5).contains(quiet))
-                #expect((3...34).contains(loud))
+                #expect((3...26).contains(loud))
                 #expect(loud > quiet)
             }
         }
         let centerHeights = stride(from: 0.0, through: 1.0, by: 1.0 / 30).map {
-            SoundWaveform.height(for: 8, level: 1, time: $0, reduceMotion: false)
+            SoundWaveform.height(for: SoundWaveform.barCount / 2, level: 1, time: $0, reduceMotion: false)
         }
-        #expect(centerHeights.max()! - centerHeights.min()! > 15)
+        #expect(centerHeights.max()! - centerHeights.min()! > 10)
     }
 
     @Test func reducedMotionRemovesTheDecorativeWaveButRetainsAudioFeedback() {

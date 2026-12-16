@@ -32,6 +32,10 @@ final class GlobalShortcutManager: ObservableObject {
     private let action: @MainActor () -> Void
     private var registration: GlobalHotKey?
 
+    var registeredShortcut: String? {
+        registration == nil ? nil : shortcut.displayName
+    }
+
     init(
         defaults: UserDefaults = .standard,
         action: @escaping @MainActor () -> Void
@@ -85,6 +89,7 @@ final class GlobalShortcutManager: ObservableObject {
             let candidate = try GlobalHotKey(
                 keyCode: shortcut.keyCode,
                 modifiers: shortcut.modifiers,
+                displayName: shortcut.displayName,
                 action: action
             )
             registration = candidate

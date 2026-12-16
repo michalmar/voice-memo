@@ -15,20 +15,17 @@ same audio also streams to MAI-Transcribe-2-Streaming and Stop saves the confirm
 text without an upload; see [Live dictation](#live-dictation). Otherwise, Stop
 sends that recording to the synchronous `POST /v1/transcriptions` endpoint, which
 calls MAI-Transcribe-2 and stores the verbatim result directly when refinement is
-disabled. While listening, the HUD starts minimized with audio-reactive bars, the
-Refine switch, and Stop; during live dictation it widens to show the latest words on
-one line. Clicking the bars expands it to expose the MM:SS recording timer, Cancel, a
-minimize control, and the full live transcript when one is available. Compact
-icon-labeled switches for Luna refinement and Meeting helper stay visible in both
-layouts.
+disabled. The same hotkey stops capture. Key repeats are ignored until release.
+The compact HUD keeps a single width during startup, listening and processing.
+Click the bars or chevron for details. A hidden panel stays hidden during processing;
+the menu item remains available to stop recording.
 The timer uses the recorder's audio duration, not the view's lifetime or a wall clock,
 so opening the microphone and resizing the HUD do not affect the elapsed time.
-The HUD's Refine switch is enabled by default and adds `X-Refine: true` (or
+Luna refinement is enabled by default and adds `X-Refine: true` (or
 `"refine": true` for a live transcript), which runs the same
 Luna cleanup used by the iOS pipeline before the transcript is stored. The
 microphone is released before the request begins, so another recording can start
-while earlier requests remain in flight. Hovering over the switch states whether
-Luna will refine the transcript at Stop. The menu-bar app is usually inactive while
+while earlier requests remain in flight. The menu-bar app is usually inactive while
 the non-activating HUD is visible, so the panel sets
 `allowsToolTipsWhenApplicationIsInactive`; otherwise AppKit suppresses its hover text.
 
@@ -60,9 +57,13 @@ pending, so the next analysis covers it. Analyses run in tasks separate from aud
 streaming, so model latency or failure cannot backpressure PCM streaming. The Mac
 applies operations idempotently. The expanded HUD groups rows by type in a bounded
 scroll view, with open items first and changed rows highlighted for five seconds; the
-minimized HUD shows an unread count. The header copies the minutes as Markdown, and
-deleting a row adds its text to `dismissed`. The endpoint is authenticated but does
-not write transcript text or items to storage.
+minimized HUD counts distinct changed items not yet seen. A deletion adds the item
+to `dismissed` and can be undone. The analysis endpoint does not persist meeting data.
+Each recording owns a separate meeting session. Stop releases the microphone, then
+drains the stream and passes its final confirmed text to that session. The last
+analysis follows any outstanding analysis. The local history row exposes finishing,
+ready or partial notes, not a new cloud summary. Local notes are removed at expiry
+(at most 48 hours), on deletion and on sign-out.
 
 Mac users can also save up to 4,000 characters of optional refinement instructions
 in Settings. Non-empty instructions are sent beside the audio as multipart form
@@ -99,7 +100,6 @@ sequenceDiagram
     participant Table as Azure Table Storage
     participant Clipboard as macOS clipboard
     participant Target as Previously active app
-    participant Notification as macOS notification
 
     User->>Hotkey: Press configured shortcut<br/>or choose menu action
     Hotkey->>Target: Remember active app and cursor target
@@ -136,38 +136,40 @@ sequenceDiagram
         API->>Blob: Delete raw checkpoint after durable save
         API->>Table: Mark session completed
         API-->>HUD: 201 Created + saved transcript
-        HUD->>Clipboard: Replace clipboard text
-        opt Direct paste is enabled
-            HUD->>Target: Reactivate app and insert at cursor
+        HUD->>HUD: Add to history; suppress later automatic delivery
+        opt Ordinary dictation, still current, unchanged clipboard and eligible target
+            HUD->>Clipboard: Copy and verify text
+            opt Direct paste enabled and original field and selection verified
+                HUD->>Target: Insert the recording's own text without reactivation
+            end
         end
-        HUD->>Notification: Post "transcription ready"
-        HUD-->>User: Hide when no recordings remain in flight
+        HUD-->>User: Quiet success, clipboard hint or history action
         HUD->>Recorder: Delete local M4A
     end
 ```
 
-Failures retain the Mac M4A in Application Support and show its recovery path.
+Failures retain the Mac M4A and retry metadata in Application Support. The user
+can retry after restart. The Mac checks for an existing result by session ID and
+does not submit a second request for a session still being processed. Live text
+retries use the original confirmed text, not a different audio format. Retries
+go to history only. Failure to remove delivered audio is a cleanup issue, not a retry.
 Refinement failures retain the raw checkpoint; persistence failures mark the
 session `failed` with a stage-specific code rather than leaving it `refining`.
 The synchronous response and clipboard delivery occur only after storage succeeds.
 
 Every stopped recording owns an independent asynchronous request. The controller
 tracks the number of requests in flight, while permitting one new active recording.
-The expanded HUD can therefore show “Listening” and an earlier-transcription count at the
-same time. For requests using Luna, it polls the session status while the synchronous
-request is in flight and changes the HUD from “Transcribing” to “Refining with Luna.”
-Processing and errors expand the HUD automatically; each new recording starts
-minimized. Resizing preserves the panel's top-center anchor and keeps it on-screen.
+Only the current recording owns the HUD. Older failures are listed in the menu.
+For requests using Luna, the client polls the session status to identify refinement.
+Resizing preserves the panel's top-center anchor and keeps it on-screen.
 The API also marks the returned transcript as refined, which keeps a sparkle badge
 in macOS history and lets the app warn when an older backend does not confirm Luna.
 
-The notification is local: the returned transcript is added to Mac history, marked
-as already copied, placed on `NSPasteboard.general`, optionally inserted into the
-focused control of the app that was active when recording began, and followed by a
-`UNUserNotificationCenter` notification. Direct insertion requires the user-granted
-macOS Accessibility permission and is enabled by default. Because the transcript ID
-is marked as copied, later Web PubSub or reconciliation delivery does not copy it a
-second time.
+Every capture owns its delivery context, including its order, initial pasteboard
+change count and destination. Direct insertion requires Accessibility access and
+is enabled by default. A newer capture or changed destination prevents insertion.
+The history-only fallback does not steal focus or post Command-V to another app.
+Routine local completion is silent; phone delivery remains separate.
 
 The history menu starts at its content's intrinsic height and retains its history
 area height while open, even as rows are deleted or the empty state appears. This
@@ -267,7 +269,7 @@ after 50. After a transient failure, the Mac waits 2 seconds, reconnects with
 still holds. Confirmed words are kept; provisional words are rebuilt.
 
 `unauthorized`, `forbidden`, `unavailable`, and `invalid_request` are permanent. The
-Mac stops streaming, the HUD returns to its recording-only layout, and Stop uploads
+Mac stops streaming, the HUD indicates transcription after Stop, and Stop uploads
 the recording without waiting. The API reports `unavailable` when live dictation is
 disabled, and when MAI refuses session setup with an HTTP 4xx handshake status other
 than 408 or 429 or with an error event. A missing role or deployment therefore does

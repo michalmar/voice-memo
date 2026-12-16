@@ -2,6 +2,25 @@ import SwiftUI
 import VoicePromptKit
 
 @main
+enum VoicePromptMain {
+    @MainActor
+    static func main() {
+        // Hosted tests construct their own dependencies. Do not start account sync, register
+        // the user's shortcut or open local recording storage in the test process.
+        let environment = ProcessInfo.processInfo.environment
+        if environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil {
+            TestHost.main()
+        } else {
+            VoicePromptMacApp.main()
+        }
+    }
+
+    private struct TestHost: App {
+        var body: some Scene { Settings { EmptyView() } }
+    }
+}
+
 struct VoicePromptMacApp: App {
     @StateObject private var synchronizer: CompletionSynchronizer
     @StateObject private var transcription: TranscriptionController
@@ -38,11 +57,10 @@ struct VoicePromptMacApp: App {
         let transcription = TranscriptionController(
             client: client,
             synchronizer: sync,
-            clipboard: clipboard,
             streamConnector: URLSessionDictationStreamConnector(baseURL: baseURL, credentials: credentials)
         )
         let shortcut = GlobalShortcutManager {
-            Task { await transcription.startListening() }
+            Task { await transcription.toggleRecording() }
         }
         _synchronizer = StateObject(wrappedValue: sync)
         _transcription = StateObject(wrappedValue: transcription)
@@ -59,17 +77,23 @@ struct VoicePromptMacApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("VoicePrompt", image: "MenuBarIcon") {
+        MenuBarExtra {
             HistoryMenuView(
                 synchronizer: synchronizer,
                 transcription: transcription,
                 overlayPresentation: overlayPresentation,
-                shortcutName: shortcut.isEnabled ? shortcut.shortcut.displayName : "Menu only"
+                shortcutName: shortcut.registeredShortcut ?? "Menu only"
             ) {
                 settingsWindow.show(
                     synchronizer: synchronizer,
                     shortcut: shortcut
                 )
+            }
+        } label: {
+            if transcription.captureState == .listening {
+                Label("VoicePrompt recording", systemImage: "record.circle.fill")
+            } else {
+                Label("VoicePrompt", image: "MenuBarIcon")
             }
         }
         .menuBarExtraStyle(.window)
@@ -80,6 +104,12 @@ struct VoicePromptMacApp: App {
             overlay.update()
         }
         .onChange(of: transcription.lastError) {
+            overlay.update()
+        }
+        .onChange(of: transcription.deliveryMessage) {
+            overlay.update()
+        }
+        .onChange(of: transcription.isMicrophoneInterrupted) {
             overlay.update()
         }
         .onChange(of: transcription.isLiveTranscriptionActive) {

@@ -682,7 +682,7 @@ xcodebuild -project Apple/VoicePrompt.xcodeproj \
 3. Confirm the backend URL.
 4. Sign in with the allowed Microsoft account.
 5. Configure or disable the global shortcut.
-6. Leave **Paste text into the active app** enabled if you want automatic paste.
+6. Leave **Paste into the original text field** enabled if you want automatic paste.
 7. Optionally add custom Luna instructions in the **Luna Refinement** text area.
 
 Custom instructions:
@@ -697,36 +697,41 @@ Custom instructions:
 macOS asks for:
 
 - **Microphone** permission to record.
-- **Accessibility** permission when automatic paste is first used.
+- **Accessibility** permission for direct insertion. Use **Request Access** in Settings.
 
 Accessibility permission is not required if you only want the transcript copied
 to the clipboard.
 
 The app's Settings show the actual macOS Accessibility status separately from the
-**Paste text into the active app** preference. The preference enables the feature;
+**Paste into the original text field** preference. The preference enables the feature;
 the macOS permission authorizes it.
 
 ### 8.4 Use quick transcription
 
 1. Press the configured shortcut, Shift-Command-Space by default, or select
    **Start Quick Transcription** from the menu.
-2. Confirm the **Refine** switch, shown in both the minimized and expanded HUD, is
-   in the desired state. Hover over it to see whether Luna refinement is on.
-3. Speak.
-4. Select **Stop** to transcribe, or **Cancel** to discard the local recording.
+2. Check the Luna and Meeting helper buttons. Meeting helper changes delivery to
+   manual copy from history. Turn it off for ordinary dictation.
+3. Speak after the microphone opens. Click the waveform or chevron for details.
+4. Press the same shortcut or select **Stop** in the HUD or menu. The shortcut
+   also works with the HUD hidden. **Discard recording** deletes local audio after
+   confirmation. It cannot recall audio already streamed.
 
-With live dictation, words appear while you speak. The minimized HUD widens to
-show the latest words on one line, starting with **Listening…**, and the expanded
-HUD shows the whole transcript. **Stop** saves the streamed text without uploading
-the recording. If the HUD returns to its compact layout while you are still
-recording, live dictation is unavailable; keep speaking, and **Stop** uploads the
-recording as usual. To always upload, turn off **Show live transcription while
-recording** in Settings.
+With **Stream audio for live transcription** enabled, words appear while you speak.
+The expanded HUD shows recent text. Scroll up to pause following the transcript,
+then select **Jump to live**. Stop normally saves confirmed text without another
+audio upload. If live transcription is unavailable but recording continues, Stop
+uploads the recording. If the microphone disconnects, reconnect or finish instead.
+
+For ordinary dictation, keep the cursor in the original field. **Copied · ⌘V**
+means paste manually. If the target or clipboard changed, or insertion could
+not be verified, check the destination before copying from history. When using
+Meeting helper, choose **Copy notes** or **Copy transcript** in history. The
+notes are local, expire within 48 hours and are cleared on deletion or sign-out.
 
 When refinement is enabled:
 
-- The HUD displays a spinner with a sparkle.
-- The title changes to **Refining with Luna** when the backend reports that phase.
+- The HUD indicates refinement when the backend reports that phase.
 - A completed, backend-confirmed refined transcript keeps a sparkle in history.
 
 If the app says the backend did not confirm refinement, verify the OpenAPI contract
@@ -947,10 +952,13 @@ retain the recording at:
 ~/Library/Application Support/VoicePrompt/QuickRecordings/<session-id>.m4a
 ```
 
-The error includes the exact path. Dismissing it or starting another recording
-does not delete the saved file. Retained failures have no automatic local expiry;
-remove them manually once they are no longer needed. There is not yet an in-app
-retry/import workflow for these files.
+Open **On This Mac · Needs Attention** for **Details**, **Show in Finder** and,
+where available, **Retry transcription**. Dismissing an error does not delete
+the recording. Retry preserves the session and output settings and checks for an
+existing result first. A live save failure also allows copying the confirmed
+original. Retry data in `QuickRecordings/Recovery` can include confirmed text
+and custom instructions. Failed requests have no automatic local expiry.
+Do not retranscribe a cleanup-only failure: the result is already in history.
 
 Before Luna refinement, the backend saves raw text in a private checkpoint blob
 under `transcripts/checkpoints/<owner-hash>/<session-id>/`. These JSON files contain
@@ -989,7 +997,7 @@ restore recordings already discarded by older app/backend versions.
 Live dictation falls back to uploading the recording, so these problems delay a
 transcript but do not lose it.
 
-- Confirm **Show live transcription while recording** is on in Mac Settings.
+- Confirm **Stream audio for live transcription** is on in Mac Settings.
 - Confirm `live_dictation` is `true` in the OpenAPI check from section 6.6. Older
   API revisions reject the stream, so the Mac uploads every recording.
 - Confirm `dictation_stream_enabled` is `true` and MAI-Transcribe-2-Streaming is
@@ -1006,8 +1014,8 @@ transcript but do not lose it.
     check the deployment name and the resource that hosts it.
   - `Dictation stream failed`: a network or service failure. The Mac retries
     every 2 seconds.
-- If the HUD returns to its compact layout during a recording, the API reported
-  live dictation as unavailable or refused. **Stop** uploads at once.
+- If the HUD indicates text after Stop, live dictation is unavailable or off.
+  **Stop** uploads the local recording.
 - If **Stop** pauses for 10 seconds or longer before transcribing, the stream
   stopped confirming audio, so the Mac uploaded the recording instead.
 - Each API replica streams at most four recordings at once. Further recordings

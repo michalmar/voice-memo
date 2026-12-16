@@ -29,11 +29,17 @@ struct SettingsView: View {
                     ShortcutRecorder(manager: shortcut)
                         .disabled(!shortcut.isEnabled)
                 }
-                Toggle("Show live transcription while recording", isOn: $liveTranscription)
-                Text("Streams audio to MAI-Transcribe-2-Streaming so words appear in the recording HUD as you speak, and skips the upload after you stop. If live transcription is unavailable, VoicePrompt transcribes the saved recording instead.")
+                Text("Press the same shortcut to start and stop. To change it, click the shortcut and press at least two modifiers with another key.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Toggle("Paste text into the active app", isOn: $pasteQuickTranscription)
+                if let error = shortcut.registrationError {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+                Toggle("Stream audio for live transcription", isOn: $liveTranscription)
+                Text("Live transcription sends audio as you speak. If off or unavailable, VoicePrompt uploads the recording after Stop. Discard deletes local audio but cannot recall audio already sent.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Paste into the original text field", isOn: $pasteQuickTranscription)
                 if pasteQuickTranscription {
                     LabeledContent(
                         "Accessibility access",
@@ -62,16 +68,23 @@ struct SettingsView: View {
                         synchronizer.dismissPasteError()
                     }
                 }
-                Text("When enabled and Accessibility access is granted, VoicePrompt returns to the app that was active when recording started and inserts the transcription at the cursor.")
+                Text("Without Accessibility access, use the clipboard. If the destination or clipboard changes, find the result in history. Meeting helper uses manual copy.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Click the shortcut, then press at least two modifier keys and another key. Stop releases the microphone before transcription, so you can immediately start another recording.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let error = shortcut.registrationError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                Toggle("Launch at Login", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, enabled in
+                        guard enabled != (SMAppService.mainApp.status == .enabled) else { return }
+                        do {
+                            if enabled { try SMAppService.mainApp.register() }
+                            else { try SMAppService.mainApp.unregister() }
+                            launchAtLoginError = nil
+                        } catch {
+                            launchAtLoginError = error.localizedDescription
+                        }
+                        launchAtLogin = SMAppService.mainApp.status == .enabled
+                    }
+                if let error = launchAtLoginError {
+                    Text(error).font(.caption).foregroundStyle(.red)
                         .textSelection(.enabled)
                 }
             }
@@ -133,21 +146,6 @@ struct SettingsView: View {
                 }
                 if let error = synchronizer.liveError {
                     Text("Live updates: \(error)").font(.caption).foregroundStyle(.secondary)
-                }
-                Toggle("Launch at Login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, enabled in
-                        guard enabled != (SMAppService.mainApp.status == .enabled) else { return }
-                        do {
-                            if enabled { try SMAppService.mainApp.register() }
-                            else { try SMAppService.mainApp.unregister() }
-                            launchAtLoginError = nil
-                        } catch {
-                            launchAtLoginError = error.localizedDescription
-                        }
-                        launchAtLogin = SMAppService.mainApp.status == .enabled
-                    }
-                if let error = launchAtLoginError {
-                    Text(error).font(.caption).foregroundStyle(.red)
                 }
                 if synchronizer.isSignedIn {
                     Button("Sign Out", role: .destructive) {

@@ -3,13 +3,25 @@ import VoicePromptKit
 
 struct TranscriptMenuItem: View {
     let transcript: Transcript
+    let notes: MeetingNotes?
     let isDeleting: Bool
     let isProcessing: Bool
-    let copy: () -> Void
+    let copy: () -> Bool
+    let copyNotes: () -> Bool
     let process: () -> Void
     let delete: () -> Void
-    @State private var copied = false
+    @State private var copied: String?
     @State private var isHovered = false
+    @State private var confirmingDelete = false
+    @State private var showingNotes = false
+
+    private func notesTitle(_ notes: MeetingNotes) -> String {
+        switch notes.state {
+        case .finishing: "Finishing notes…"
+        case .ready: "Ready"
+        case .partial: "Partial notes"
+        }
+    }
 
     private var isHighlighted: Bool { isHovered && !isDeleting }
     private var highlightedText: Color { Color(nsColor: .selectedMenuItemTextColor) }
@@ -21,11 +33,50 @@ struct TranscriptMenuItem: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            transcriptRow
+            if let notes {
+                HStack {
+                    Button(notesTitle(notes)) { showingNotes.toggle() }
+                        .popover(isPresented: $showingNotes) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(notesTitle(notes)).font(.headline)
+                                    if let error = notes.error { Text(error).foregroundStyle(.secondary) }
+                                    Text(notes.markdown.isEmpty ? "No meeting items yet." : notes.markdown)
+                                        .textSelection(.enabled)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(width: 360, height: 220).padding()
+                        }
+                        .accessibilityLabel("View meeting notes: \(notesTitle(notes))")
+                    Spacer()
+                    Button("Copy notes") { copied = copyNotes() ? "Notes copied" : nil }
+                        .disabled(notes.state == .finishing || notes.items.isEmpty)
+                    Button("Copy transcript", action: copyTranscript)
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+                .disabled(isDeleting)
+            }
+        }
+        .confirmationDialog("Delete from cloud history?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive, action: delete)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(notes == nil ? "This cannot be undone." : "This also deletes the meeting notes on this Mac. This cannot be undone.")
+        }
+    }
+
+    private func copyTranscript() {
+        copied = copy() ? "Copied" : nil
+    }
+
+    private var transcriptRow: some View {
         HStack(spacing: 8) {
-            Button {
-                copy()
-                copied = true
-            } label: {
+            Button(action: copyTranscript) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: Self.preview(transcript.markdown))
                         .lineLimit(2)
@@ -43,8 +94,8 @@ struct TranscriptMenuItem: View {
                                 .help("Refined")
                                 .accessibilityLabel("Refined")
                         }
-                        if copied {
-                            Label("Copied", systemImage: "checkmark")
+                        if let copied {
+                            Label(copied, systemImage: "checkmark")
                                 .foregroundStyle(isHighlighted ? highlightedText : .green)
                         }
                     }
@@ -61,8 +112,8 @@ struct TranscriptMenuItem: View {
                   ? "Copy the meeting summary to the clipboard"
                   : "Copy the full transcript to the clipboard")
             .accessibilityLabel(transcript.isMeetingSummary
-                                ? "Meeting summary: \(transcript.markdown)"
-                                : transcript.markdown)
+                                ? "Meeting summary: \(Self.preview(transcript.markdown))"
+                                : Self.preview(transcript.markdown))
             .accessibilityHint(transcript.isMeetingSummary
                                ? "Copy this meeting summary to the clipboard"
                                : "Copy this transcript to the clipboard")
@@ -88,17 +139,21 @@ struct TranscriptMenuItem: View {
                 }
             }
 
+            Divider().frame(height: 20)
             if isDeleting {
                 ProgressView().controlSize(.small)
                     .accessibilityLabel("Deleting cloud transcript")
                     .frame(width: 28)
             } else {
-                Button(role: .destructive, action: delete) {
+                Button(role: .destructive) {
+                    confirmingDelete = true
+                } label: {
                     Image(systemName: "trash")
                         .frame(width: 28, height: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .disabled(isProcessing)
                 .foregroundStyle(isHighlighted ? highlightedText : .red)
                 .accessibilityLabel(transcript.isMeetingSummary
                                     ? "Delete cloud meeting summary"
@@ -118,10 +173,10 @@ struct TranscriptMenuItem: View {
         .onHover { isHovered = $0 }
         .onDisappear { isHovered = false }
         .task(id: copied) {
-            guard copied else { return }
+            guard copied != nil else { return }
             do { try await Task.sleep(for: .seconds(2)) }
             catch { return }
-            copied = false
+            copied = nil
         }
     }
 }

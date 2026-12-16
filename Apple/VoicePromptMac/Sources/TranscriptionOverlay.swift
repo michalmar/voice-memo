@@ -5,30 +5,30 @@ import VoicePromptKit
 
 @MainActor
 final class TranscriptionOverlayPresentation: ObservableObject {
-    @Published private(set) var isMinimized = false
+    @Published private(set) var isMinimized = true
     @Published private(set) var isHidden = false
+    @Published fileprivate var panelIsVisible = false
     private var captureState = TranscriptionController.CaptureState.idle
     private var hasError = false
 
     func update(captureState: TranscriptionController.CaptureState, hasError: Bool) {
-        if captureState != .listening || hasError {
-            isMinimized = false
-            isHidden = false
-        } else if self.captureState != .listening {
+        let idleError = captureState == .idle && hasError
+        if self.captureState != captureState || self.hasError != idleError {
             isMinimized = true
-            isHidden = false
+            if captureState == .starting || (captureState == .listening && self.captureState != .starting) {
+                isHidden = false
+            }
         }
         self.captureState = captureState
-        self.hasError = hasError
+        self.hasError = idleError
     }
 
     func setMinimized(_ minimized: Bool) {
-        guard captureState == .listening, !hasError else { return }
+        guard captureState == .listening || hasError else { return }
         isMinimized = minimized
     }
 
     func setHidden(_ hidden: Bool) {
-        guard captureState == .listening, !hasError else { return }
         if hidden {
             isMinimized = true
         }
@@ -37,15 +37,12 @@ final class TranscriptionOverlayPresentation: ObservableObject {
 }
 
 enum TranscriptionOverlayLayout {
-    static let expandedSize = NSSize(width: 430, height: 92)
-    /// Fits the waveform, feature switches, and Stop.
-    static let minimizedSize = NSSize(width: 300, height: 60)
-    static let errorSize = NSSize(width: 366, height: 220)
-    /// Live transcription widens the pill for a one-line caption and adds a transcript area when expanded.
-    static let liveMinimizedSize = NSSize(width: 520, height: 60)
-    static let liveExpandedSize = NSSize(width: 520, height: 188)
-    static let meetingMinimizedSize = NSSize(width: 350, height: 60)
-    static let meetingExpandedSize = NSSize(width: 520, height: 390)
+    static let minimizedSize = NSSize(width: 440, height: 60)
+    static let expandedSize = NSSize(width: 520, height: 164)
+    static let errorSize = NSSize(width: 440, height: 108)
+    static let errorDetailsSize = NSSize(width: 440, height: 224)
+    static let liveExpandedSize = NSSize(width: 520, height: 240)
+    static let meetingExpandedSize = NSSize(width: 520, height: 440)
 
     static func size(
         isMinimized: Bool,
@@ -54,35 +51,22 @@ enum TranscriptionOverlayLayout {
         meetingHelperEnabled: Bool = false,
         preferredExpandedSize: NSSize? = nil
     ) -> NSSize {
-        if hasError { return errorSize }
-        let minimum = minimumSize(
-            isMinimized: isMinimized, isLive: isLive, meetingHelperEnabled: meetingHelperEnabled
-        )
-        guard !isMinimized, let preferredExpandedSize else { return minimum }
+        if hasError { return isMinimized ? errorSize : errorDetailsSize }
+        if isMinimized { return minimizedSize }
+        let minimum = meetingHelperEnabled ? meetingExpandedSize : (isLive ? liveExpandedSize : expandedSize)
+        guard let preferredExpandedSize else { return minimum }
         return NSSize(
             width: max(minimum.width, preferredExpandedSize.width),
             height: max(minimum.height, preferredExpandedSize.height)
         )
     }
 
-    private static func minimumSize(
-        isMinimized: Bool, isLive: Bool, meetingHelperEnabled: Bool
-    ) -> NSSize {
-        if meetingHelperEnabled {
-            if isMinimized { return isLive ? liveMinimizedSize : meetingMinimizedSize }
-            if isLive { return meetingExpandedSize }
-        }
-        if isLive {
-            return isMinimized ? liveMinimizedSize : liveExpandedSize
-        }
-        return isMinimized ? minimizedSize : expandedSize
-    }
-
     /// Bounds the text SwiftUI lays out on every update to `limit` characters, keeping the most recent
     /// whole words after a leading ellipsis.
     static func liveCaption(_ text: String, limit: Int) -> String {
-        guard limit > 0, text.count > limit else { return text }
-        let start = text.index(text.endIndex, offsetBy: -(limit - 1))
+        guard limit > 0, let cut = text.index(text.endIndex, offsetBy: -limit, limitedBy: text.startIndex),
+              cut != text.startIndex else { return text }
+        let start = text.index(after: cut)
         let tail = text[start...]
         let words = text[text.index(before: start)].isWhitespace
             ? tail.drop { $0.isWhitespace }
@@ -108,6 +92,7 @@ final class TranscriptionOverlayController {
     private let presentation: TranscriptionOverlayPresentation
     private var sizeSubscription: AnyCancellable?
     private var visibilitySubscription: AnyCancellable?
+    private var occlusionSubscription: AnyCancellable?
     private var preferredExpandedSize: NSSize?
 
     init(
@@ -118,7 +103,7 @@ final class TranscriptionOverlayController {
         self.controller = controller
         self.presentation = presentation
         panel = TranscriptionPanel(
-            contentRect: NSRect(origin: .zero, size: TranscriptionOverlayLayout.expandedSize),
+            contentRect: NSRect(origin: .zero, size: TranscriptionOverlayLayout.minimizedSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -126,6 +111,12 @@ final class TranscriptionOverlayController {
         panel.onHandleResizeEnded = { [weak self] in
             self?.rememberExpandedSize()
         }
+        occlusionSubscription = NotificationCenter.default
+            .publisher(for: NSWindow.didChangeOcclusionStateNotification, object: panel)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.presentation.panelIsVisible = self.panel.occlusionState.contains(.visible)
+            }
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isOpaque = false
@@ -137,7 +128,7 @@ final class TranscriptionOverlayController {
         panel.isMovable = true
         panel.isMovableByWindowBackground = true
         panel.setFrameAutosaveName("quick-transcription-overlay")
-        let hostingView = NSHostingView(
+        let hostingView = HUDHostingView(
             rootView: TranscriptionOverlay(
                 controller: controller, shortcut: shortcut, presentation: presentation
             )
@@ -180,13 +171,14 @@ final class TranscriptionOverlayController {
     private func resize(minimized: Bool) {
         guard !panel.inLiveResize, !panel.isResizingWithHandle else { return }
         guard let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let hasError = controller.captureState == .idle && controller.lastError != nil
         let minimum = TranscriptionOverlayLayout.size(
             isMinimized: minimized,
-            hasError: controller.lastError != nil,
+            hasError: hasError,
             isLive: controller.showsLiveText,
             meetingHelperEnabled: controller.meetingHelperEnabled
         )
-        let isResizable = !minimized && controller.lastError == nil
+        let isResizable = !minimized && controller.captureState == .listening
         panel.minimumResizeSize = NSSize(
             width: min(minimum.width, screen.visibleFrame.width),
             height: min(minimum.height, screen.visibleFrame.height)
@@ -194,7 +186,7 @@ final class TranscriptionOverlayController {
         panel.allowsUserResize = isResizable
         let size = TranscriptionOverlayLayout.size(
             isMinimized: minimized,
-            hasError: controller.lastError != nil,
+            hasError: hasError,
             isLive: controller.showsLiveText,
             meetingHelperEnabled: controller.meetingHelperEnabled,
             preferredExpandedSize: preferredExpandedSize
@@ -203,10 +195,7 @@ final class TranscriptionOverlayController {
             resizing: panel.frame, to: size, within: screen.visibleFrame
         )
         guard frame != panel.frame else { return }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
-            panel.setFrame(frame, display: true, animate: panel.isVisible && context.duration > 0)
-        }
+        panel.setFrame(frame, display: true)
     }
 
     private func rememberExpandedSize() {
@@ -223,6 +212,10 @@ final class TranscriptionOverlayController {
             y: screen.visibleFrame.maxY - frame.height - 56
         ))
     }
+}
+
+private final class HUDHostingView: NSHostingView<TranscriptionOverlay> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 final class TranscriptionPanel: NSPanel {
@@ -242,60 +235,41 @@ struct TranscriptionOverlay: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @AppStorage(QuickTranscriptionDefaults.refine) private var refine = true
+    @State private var confirmingDiscard = false
+    @State private var showingMeetingNotice = false
+
+    private var hasError: Bool {
+        controller.captureState == .idle && controller.lastError != nil
+    }
 
     private var isMinimized: Bool {
-        presentation.isMinimized && controller.lastError == nil
+        presentation.isMinimized || (!hasError && controller.captureState != .listening)
     }
 
     private var size: NSSize {
         TranscriptionOverlayLayout.size(
             isMinimized: isMinimized,
-            hasError: controller.lastError != nil,
+            hasError: hasError,
             isLive: controller.showsLiveText,
             meetingHelperEnabled: controller.meetingHelperEnabled
         )
     }
 
     private var isResizable: Bool {
-        !isMinimized && controller.lastError == nil
+        !isMinimized && controller.captureState == .listening
     }
 
     var body: some View {
         Group {
-            if isMinimized {
-                minimizedContent
-            } else {
+            if hasError, let error = controller.lastError {
+                recovery(message: error)
+            } else if controller.captureState == .listening {
                 VStack(spacing: 0) {
-                    expandedContent
-                        .frame(height: 72)
-                    if let error = controller.lastError {
-                        TranscriptionErrorDetails(message: error)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 12)
-                    } else if controller.showsLiveText && controller.meetingHelperEnabled {
-                        VStack(spacing: 8) {
-                            LiveTranscript(text: controller.liveText)
-                                .frame(height: 92)
-                            MeetingInsightsView(
-                                insights: controller.meetingInsights,
-                                highlightedIDs: controller.highlightedMeetingInsightIDs,
-                                isAnalyzing: controller.meetingHelperIsAnalyzing,
-                                error: controller.meetingHelperError,
-                                copyMarkdown: controller.copyMeetingInsightsAsMarkdown,
-                                deleteInsight: controller.deleteMeetingInsight
-                            )
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 12)
-                        .padding(.top, -8)
-                    } else if controller.showsLiveText {
-                        LiveTranscript(text: controller.liveText)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 12)
-                            // The top fade starts in the empty band below the header controls.
-                            .padding(.top, -8)
-                    }
+                    recordingBar
+                    if !isMinimized { recordingDetails }
                 }
+            } else {
+                statusBar
             }
         }
         .frame(
@@ -308,7 +282,7 @@ struct TranscriptionOverlay: View {
             alignment: .top
         )
         .background {
-            RoundedRectangle(cornerRadius: isMinimized ? 20 : 18, style: .continuous)
+            RoundedRectangle(cornerRadius: isMinimized && !hasError ? 20 : 18, style: .continuous)
                 .fill(
                     reduceTransparency
                         ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
@@ -316,8 +290,8 @@ struct TranscriptionOverlay: View {
                 )
         }
         .overlay {
-            RoundedRectangle(cornerRadius: isMinimized ? 20 : 18, style: .continuous)
-                .strokeBorder(contrast == .increased ? Color.primary : .white.opacity(0.16))
+            RoundedRectangle(cornerRadius: isMinimized && !hasError ? 20 : 18, style: .continuous)
+                .strokeBorder(contrast == .increased ? Color.primary : Color(nsColor: .separatorColor))
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .bottomTrailing) {
@@ -337,188 +311,207 @@ struct TranscriptionOverlay: View {
             }
         }
         .padding(10)
-        .onChange(of: isMinimized) {
-            if !isMinimized { controller.markMeetingInsightsSeen() }
+        .onExitCommand {
+            if confirmingDiscard { confirmingDiscard = false }
+            else if controller.captureState == .starting {
+                Task {
+                    guard controller.captureState == .starting else { return }
+                    await controller.cancelListening()
+                }
+            }
+            else if !isMinimized { presentation.setMinimized(true) }
+            else if hasError { controller.dismissError() }
+            else if controller.captureState == .idle { controller.dismissDelivery() }
         }
-        .onChange(of: controller.unreadMeetingInsights) {
-            if !isMinimized && controller.unreadMeetingInsights > 0 { controller.markMeetingInsightsSeen() }
+        .onChange(of: isMinimized) { confirmingDiscard = false }
+        .onChange(of: controller.captureState) { confirmingDiscard = false }
+        .task(id: controller.meetingHelperEnabled && controller.captureState == .listening && !presentation.isHidden) {
+            showingMeetingNotice = controller.meetingHelperEnabled && controller.captureState == .listening
+                && !presentation.isHidden
+            guard showingMeetingNotice else { return }
+            try? await Task.sleep(for: .seconds(5))
+            if !Task.isCancelled { showingMeetingNotice = false }
         }
     }
 
-    private var minimizedContent: some View {
-        HStack(spacing: 12) {
-            PanelDragHandle()
+    private var recordingBar: some View {
+        HStack(spacing: 5) {
+            ZStack {
+                if controller.isMicrophoneInterrupted {
+                    Image(systemName: "mic.slash.fill")
+                } else {
+                    SoundBars(level: controller.level)
+                }
+                WindowDragArea { presentation.setMinimized(!isMinimized) }
+            }
+            .frame(width: 28, height: 32)
+            .help("Click to toggle details or drag to move the HUD")
+            .accessibilityHidden(true)
 
+            Text(controller.recordingTime)
+                .font(.callout.weight(.semibold))
+                .monospacedDigit()
+                .fixedSize()
+                .accessibilityLabel("Captured audio")
+                .accessibilityValue(controller.recordingTime)
+                .accessibilityIdentifier("recording-timer")
+
+            caption
+                .font(.callout)
+                .lineLimit(1)
+                .padding(.leading, 3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("live-transcript-caption")
+
+            if controller.isMicrophoneInterrupted {
+                Button("Resume") { Task { await controller.resumeMicrophone() } }
+                    .accessibilityLabel("Resume microphone")
+                    .fixedSize()
+            } else if isMinimized {
+                featureButtons
+            }
             Button {
-                presentation.setMinimized(false)
+                presentation.setMinimized(!isMinimized)
             } label: {
-                SoundBars(level: controller.level)
-                    .frame(width: 72, height: 34)
-                    .contentShape(Rectangle())
+                Image(systemName: isMinimized ? "chevron.down" : "chevron.up")
+                    .font(.callout.weight(.semibold))
+                    .frame(width: 28, height: 28)
             }
             .buttonStyle(HUDButtonStyle())
             .keyboardShortcut("m", modifiers: [.command, .shift])
-            .help("Expand recording HUD")
-            .accessibilityLabel("Expand recording HUD")
-            .accessibilityIdentifier("expand-recording-hud")
+            .help(isMinimized ? "Expand recording HUD" : "Collapse recording HUD")
+            .accessibilityLabel(isMinimized ? "Expand recording HUD" : "Collapse recording HUD")
+            .accessibilityIdentifier(isMinimized ? "expand-recording-hud" : "minimize-recording-hud")
 
-            if controller.showsLiveText {
-                Text(
-                    controller.liveText.isEmpty
-                        ? "Listening…"
-                        : TranscriptionOverlayLayout.liveCaption(controller.liveText, limit: 160)
-                )
-                .font(.callout)
-                .foregroundStyle(controller.liveText.isEmpty ? .secondary : .primary)
-                .lineLimit(1)
-                .truncationMode(.head)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityLabel("Live transcript")
-                .accessibilityValue(controller.liveText)
-                .accessibilityIdentifier("live-transcript-caption")
-            }
-
-            HStack(spacing: 8) {
-                refineToggle
-                meetingHelperToggle
-                Button {
-                    presentation.setHidden(true)
-                } label: {
-                    Image(systemName: "menubar.rectangle")
-                        .frame(width: 22, height: 22)
+            Button {
+                Task { await controller.stopListening() }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.fill").font(.caption)
+                    Text(controller.isMicrophoneInterrupted ? "Finish" : "Stop")
                 }
-                .buttonStyle(HUDButtonStyle())
-                .keyboardShortcut("h", modifiers: [.command, .shift])
-                .help("Hide recording HUD in the menu bar")
-                .accessibilityLabel("Hide recording HUD in the menu bar")
-                .accessibilityIdentifier("hide-recording-hud")
-                stopButton(size: 24)
+                .font(.callout.weight(.semibold))
+                .padding(.horizontal, 9)
+                .frame(minWidth: 62, minHeight: 28)
+                .foregroundStyle(Color(nsColor: .windowBackgroundColor))
+                .background(Color.primary, in: Capsule())
+                .fixedSize()
             }
+            .buttonStyle(HUDButtonStyle())
+            .help("Stop and transcribe")
+            .accessibilityLabel(controller.isMicrophoneInterrupted ? "Finish recording" : "Stop and transcribe")
+            .accessibilityIdentifier("stop-recording")
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .frame(height: 40)
     }
 
-    private var expandedContent: some View {
-        HStack(spacing: 10) {
-            PanelDragHandle()
-
-            if controller.captureState == .listening {
-                SoundBars(level: controller.level)
-                    .frame(width: 70, height: 34)
-            } else if controller.refinementRequestedTranscriptions > 0 {
-                RefinementProgressIndicator(
-                    isRefining: controller.displayedProcessingPhase == .refining
-                )
-            } else if controller.lastError != nil && controller.activeTranscriptions == 0 {
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-                    .frame(width: 54)
-                    .accessibilityHidden(true)
-            } else {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 54)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.headline)
-                    if controller.captureState == .listening {
-                        Text(controller.recordingTime)
-                            .font(.system(.caption, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                            .accessibilityLabel("Recording time")
-                            .accessibilityValue(controller.recordingTime)
-                            .accessibilityIdentifier("recording-timer")
-                    }
+    @ViewBuilder private var caption: some View {
+        if controller.isMicrophoneInterrupted {
+            Text("Microphone interrupted")
+        } else if controller.audioIncomplete {
+            Text("Audio incomplete")
+        } else if controller.recordingDuration == 0 && controller.liveText.isEmpty {
+            Text("Starting…")
+        } else if controller.isReconnecting {
+            Text("Recording · reconnecting…")
+        } else if !controller.isLiveTranscriptionActive {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Recording · text after Stop")
+                if controller.meetingHelperEnabled {
+                    Text("Notes paused · manual copy").font(.caption)
                 }
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            }
+        } else if showingMeetingNotice && isMinimized && controller.meetingHelperEnabled {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Manual copy after Stop").fontWeight(.medium)
+                Text("Notes or transcript · no paste").font(.caption)
+            }
+            .accessibilityElement(children: .combine)
+        } else if !isMinimized || controller.liveText.isEmpty {
+            Text("Listening…")
+        } else {
+            let latest = TranscriptionOverlayLayout.liveCaption(controller.liveText, limit: 120)
+            Text(latest)
+                .truncationMode(.head)
+                .accessibilityLabel("Recording, latest words")
+                .accessibilityValue(latest)
+        }
+    }
+
+    @ViewBuilder private var featureButtons: some View {
+        FeatureButton(
+            title: "Refine with Luna", systemImage: "sparkles",
+            detail: isMinimized ? nil : (refine ? "Luna · Polished" : "Luna · Verbatim"),
+            isOn: refine, help: Self.refineHelp(isOn: refine)
+        ) { refine.toggle() }
+        .accessibilityIdentifier("refine-toggle")
+
+        let paused = controller.meetingHelperEnabled && !controller.isLiveTranscriptionActive
+        FeatureButton(
+            title: "Meeting helper", systemImage: paused ? "pause.circle" : "person.2.fill",
+            detail: isMinimized ? nil : (paused ? "Notes paused" : "Meeting helper"),
+            isOn: controller.meetingHelperEnabled,
+            help: Self.meetingHelperHelp(isOn: controller.meetingHelperEnabled,
+                                         isLiveAvailable: controller.isLiveTranscriptionActive),
+            badge: controller.unreadMeetingInsights, paused: paused
+        ) { controller.setMeetingHelperEnabled(!controller.meetingHelperEnabled) }
+        .accessibilityIdentifier("meeting-helper-toggle")
+    }
+
+    private var recordingDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                featureButtons
+                Spacer(minLength: 0)
+                Label(controller.meetingHelperEnabled ? "Manual copy" : controller.targetDescription,
+                      systemImage: "doc.on.clipboard")
+                    .font(.callout)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if controller.captureState == .listening {
-                VStack(alignment: .trailing, spacing: 4) {
-                    HStack(spacing: 8) {
-                        refineToggle
-                        meetingHelperToggle
-
-                        Button {
-                            presentation.setMinimized(true)
-                        } label: {
-                            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.caption)
-                                .frame(width: 22, height: 22)
-                        }
-                        .buttonStyle(HUDButtonStyle())
-                        .keyboardShortcut("m", modifiers: [.command, .shift])
-                        .disabled(controller.lastError != nil)
-                        .help("Minimize recording HUD")
-                        .accessibilityLabel("Minimize recording HUD")
-                        .accessibilityIdentifier("minimize-recording-hud")
-                    }
-                    HStack(spacing: 8) {
-                        Button {
-                            Task { await controller.cancelListening() }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .frame(width: 22, height: 22)
-                        }
-                        .buttonStyle(HUDButtonStyle())
-                        .keyboardShortcut(.cancelAction)
-                        .help("Cancel without transcribing")
-                        .accessibilityLabel("Cancel recording")
-
-                        stopButton(size: 28)
-                    }
-                }
-            } else if controller.lastError != nil {
-                Button {
-                    controller.dismissError()
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.borderless)
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Dismiss error")
+            if controller.meetingHelperEnabled {
+                Text("After Stop, choose Copy notes or Copy transcript in History. No automatic paste.")
+                    .font(.caption)
             }
+            if controller.showsLiveText {
+                LiveTranscript(
+                    text: controller.liveText, confirmedText: controller.confirmedText,
+                    isFallback: !controller.isLiveTranscriptionActive && !controller.audioIncomplete
+                )
+                    .frame(height: controller.meetingHelperEnabled ? 86 : nil)
+            } else {
+                Text(controller.isMicrophoneInterrupted ? "Resume the input or finish with the audio captured so far."
+                     : "VoicePrompt sends the audio for transcription after Stop.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !controller.meetingHelperEnabled { Spacer(minLength: 0) }
+            }
+            if controller.meetingHelperEnabled {
+                MeetingInsightsView(controller: controller, presentation: presentation)
+            }
+            HStack {
+                Button("Hide HUD") { presentation.setHidden(true) }
+                    .keyboardShortcut("h", modifiers: [.command, .shift])
+                    .help("Hide the HUD without stopping recording")
+                    .accessibilityIdentifier("hide-recording-hud")
+                Spacer()
+                Button("Discard recording…") { confirmingDiscard = true }
+                    .confirmationDialog("Discard recording?", isPresented: $confirmingDiscard) {
+                        Button("Discard recording", role: .destructive) {
+                            Task { await controller.cancelListening() }
+                        }
+                        Button("Keep recording", role: .cancel) {}
+                    } message: {
+                        Text("This deletes the local recording. Audio already sent cannot be recalled.")
+                    }
+            }
+            .padding(.trailing, 12)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 12)
     }
 
-    private var refineToggle: some View {
-        CompactFeatureToggle(
-            title: "Refine with Luna",
-            systemImage: "sparkles",
-            isOn: $refine,
-            help: Self.refineHelp(isOn: refine),
-            accessibilityIdentifier: "refine-toggle"
-        )
-    }
-
-    private var meetingHelperToggle: some View {
-        CompactFeatureToggle(
-            title: "Meeting helper",
-            systemImage: "person.2.fill",
-            isOn: Binding(
-                get: { controller.meetingHelperEnabled },
-                set: { controller.setMeetingHelperEnabled($0) }
-            ),
-            help: Self.meetingHelperHelp(
-                isOn: controller.meetingHelperEnabled,
-                isLiveAvailable: controller.isLiveTranscriptionActive
-            ),
-            accessibilityIdentifier: "meeting-helper-toggle",
-            badge: isMinimized ? controller.unreadMeetingInsights : 0
-        )
-    }
-
-    /// Hover text for the unlabeled Refine switch, describing what Stop does with the current choice.
     static func refineHelp(isOn: Bool) -> String {
         isOn
             ? "Refine with Luna is on. Luna polishes the transcript when you stop."
@@ -527,32 +520,116 @@ struct TranscriptionOverlay: View {
 
     static func meetingHelperHelp(isOn: Bool, isLiveAvailable: Bool) -> String {
         if isOn && isLiveAvailable {
-            return "Meeting helper is on. Luna watches for decisions, actions, and open questions."
+            return "Luna watches for decisions, actions, and open questions. Copy notes or the transcript after Stop."
         }
         if isOn {
-            return "Meeting helper is on and will start when live transcription is available."
+            return "Meeting helper paused. Notes require live transcription. Copy manually after Stop."
         }
-        return "Meeting helper is off."
+        return "Meeting helper is off. Turn on to copy notes or the transcript manually instead of pasting."
     }
 
-    private func stopButton(size: CGFloat) -> some View {
-        Button {
-            Task { await controller.stopListening() }
-        } label: {
-            Image(systemName: "stop.fill")
-                .font(.caption)
-                .foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .background(Color(nsColor: .systemGreen), in: Circle())
+    private var statusBar: some View {
+        HStack(spacing: 8) {
+            if controller.captureState == .idle, let message = controller.deliveryMessage {
+                Image(systemName: controller.canCopyDelivery ? "clock" : "doc.on.clipboard")
+                    .accessibilityHidden(true)
+                if controller.canCopyDelivery {
+                    Button(message) { controller.copyDelivery() }
+                        .buttonStyle(.link)
+                } else {
+                    Text(message)
+                }
+                Spacer()
+                dismissButton("Dismiss delivery message", action: controller.dismissDelivery)
+            } else {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+                Text(processingTitle).font(.headline).fixedSize()
+                Spacer()
+                if controller.captureState == .starting {
+                    Button("Cancel") {
+                        Task {
+                            guard controller.captureState == .starting else { return }
+                            await controller.toggleRecording()
+                        }
+                    }
+                    .accessibilityLabel("Cancel opening microphone")
+                } else if controller.captureState == .idle, let name = shortcut.registeredShortcut {
+                    Text("\(name) to record another")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+    }
+
+    private var processingTitle: String {
+        if controller.captureState == .starting { return "Starting…" }
+        if controller.captureState == .stopping { return "Stopping…" }
+        switch controller.displayedProcessingPhase {
+        case .finishing: return "Finishing transcript…"
+        case .transcribing: return "Transcribing audio…"
+        case .refining: return "Refining with Luna…"
+        }
+    }
+
+    private func dismissButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .frame(width: 24, height: 24)
         }
         .buttonStyle(HUDButtonStyle())
-        .keyboardShortcut(.defaultAction)
-        .help("Stop and transcribe")
-        .accessibilityLabel("Stop and transcribe")
-        .accessibilityIdentifier("stop-recording")
+        .help(title)
+        .accessibilityLabel(title)
     }
 
-    private struct HUDButtonStyle: ButtonStyle {
+    private func recovery(message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(controller.errorTitle, systemImage: "exclamationmark.triangle")
+                    .font(.headline)
+                    .lineLimit(2)
+                Spacer()
+                dismissButton("Dismiss recording issue", action: controller.dismissError)
+            }
+            HStack(spacing: 8) {
+                if controller.isMicrophoneDenied {
+                    Button("Microphone Settings…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                } else if controller.canRetryLastFailure {
+                    Button(controller.requiresSignIn ? "Sign in to retry" : "Retry transcription") {
+                        Task { await controller.retryLastFailure() }
+                    }
+                } else if controller.requiresSignIn {
+                    Button("Sign in…") { Task { await controller.signIn() } }
+                }
+                if controller.hasLastRecording {
+                    Button("Show in Finder", action: controller.showLastRecording)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    presentation.setMinimized(!isMinimized)
+                } label: {
+                    Label("Details", systemImage: isMinimized ? "chevron.right" : "chevron.down")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityValue(isMinimized ? "Collapsed" : "Expanded")
+            }
+            .lineLimit(1)
+            if !isMinimized {
+                TranscriptionErrorDetails(message: message)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    fileprivate struct HUDButtonStyle: ButtonStyle {
         @State private var isHovered = false
 
         func makeBody(configuration: Configuration) -> some View {
@@ -561,44 +638,9 @@ struct TranscriptionOverlay: View {
                     Color.primary.opacity(configuration.isPressed ? 0.14 : isHovered ? 0.07 : 0),
                     in: RoundedRectangle(cornerRadius: 6)
                 )
-                .opacity(configuration.isPressed ? 0.7 : 1)
+                .opacity(configuration.isPressed ? 0.7 : isHovered ? 0.85 : 1)
                 .onHover { isHovered = $0 }
         }
-    }
-
-    private var title: String {
-        if controller.captureState == .starting { return "Opening microphone" }
-        if controller.captureState == .listening { return "Listening" }
-        if controller.lastError != nil && controller.activeTranscriptions == 0 { return "Recording issue" }
-        if controller.displayedProcessingPhase == .refining {
-            return "Refining with Luna"
-        }
-        return controller.activeTranscriptions == 1
-            ? "Transcribing"
-            : "Transcribing \(controller.activeTranscriptions) recordings"
-    }
-
-    private var detail: String {
-        if controller.captureState == .listening {
-            if controller.refiningTranscriptions > 0 {
-                return controller.activeTranscriptions == 1
-                    ? "Luna refining an earlier recording"
-                    : "Luna refining · \(controller.activeTranscriptions) earlier recordings"
-            }
-            return controller.activeTranscriptions > 0
-                ? "\(controller.activeTranscriptions) earlier recording processing"
-                : "Stop to transcribe"
-        }
-        if controller.lastError != nil && controller.activeTranscriptions == 0 { return retryMessage }
-        if controller.refiningTranscriptions > 0 && controller.activeTranscriptions > 1 {
-            let transcribing = controller.activeTranscriptions - controller.refiningTranscriptions
-            return transcribing > 0
-                ? "\(controller.refiningTranscriptions) refining · \(transcribing) transcribing"
-                : "\(controller.refiningTranscriptions) recordings refining"
-        }
-        return shortcut.isEnabled
-            ? "Press \(shortcut.shortcut.displayName) to record another"
-            : "Use the menu to record another"
     }
 
     struct TranscriptionErrorDetails: View {
@@ -620,50 +662,52 @@ struct TranscriptionOverlay: View {
             .accessibilityIdentifier("transcription-error-details")
         }
     }
-
-    private var retryMessage: String {
-        shortcut.isEnabled
-            ? "Press \(shortcut.shortcut.displayName) to try again"
-            : "Use the menu to try again"
-    }
 }
 
-private struct CompactFeatureToggle: View {
+private struct FeatureButton: View {
     let title: String
     let systemImage: String
-    @Binding var isOn: Bool
+    let detail: String?
+    let isOn: Bool
     let help: String
-    let accessibilityIdentifier: String
     var badge = 0
+    var paused = false
+    let action: () -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: systemImage)
-                .font(.caption2)
-                .foregroundStyle(isOn ? Color.accentColor : .secondary)
-                .overlay(alignment: .topTrailing) {
-                    if badge > 0 {
-                        Text(badge > 9 ? "9+" : "\(badge)")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 2)
-                            .frame(minWidth: 10, minHeight: 10)
-                            .background(.red, in: Capsule())
-                            .offset(x: 6, y: -6)
-                            .accessibilityHidden(true)
-                    }
+        let shape = RoundedRectangle(cornerRadius: 8)
+        let tint = contrast == .increased ? Color.primary : Color.accentColor
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(isOn ? tint : .primary)
+                if let detail { Text(detail).font(.callout) }
+            }
+            .padding(.horizontal, detail == nil ? 0 : 8)
+            .frame(minWidth: 28, minHeight: 28)
+            .fixedSize()
+            .background(isOn ? tint.opacity(0.12) : Color.clear, in: shape)
+            .overlay { if isOn { shape.strokeBorder(tint, lineWidth: contrast == .increased ? 2 : 1) } }
+            .contentShape(Rectangle())
+            .overlay(alignment: .topTrailing) {
+                if badge > 0 {
+                    Text(badge > 9 ? "9+" : "\(badge)")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 3)
+                        .frame(minWidth: 14, minHeight: 14)
+                        .foregroundStyle(Color(nsColor: .windowBackgroundColor))
+                        .background(Color.primary, in: Capsule())
+                        .offset(x: 4, y: -4)
+                        .allowsHitTesting(false)
                 }
-                .accessibilityHidden(true)
-            Toggle(title, isOn: $isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
+            }
         }
+        .buttonStyle(TranscriptionOverlay.HUDButtonStyle())
         .help(help)
-        .accessibilityElement(children: .combine)
         .accessibilityLabel(title)
-        .accessibilityValue(isOn ? "On" : "Off")
-        .accessibilityIdentifier(accessibilityIdentifier)
+        .accessibilityValue((paused ? "Paused" : isOn ? "On" : "Off") + (badge > 0 ? ", \(badge) changed items" : ""))
+        .accessibilityHint(help)
     }
 }
 
@@ -671,88 +715,133 @@ struct LiveTranscript: View {
     static let displayLimit = 10_000
 
     let text: String
+    var confirmedText: String = ""
+    var isFallback = false
+    @State private var reading: Preview?
+    @State private var previousFrame = CGRect.zero
 
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                Text(
-                    text.isEmpty
-                        ? "Words appear here as you speak."
-                        : TranscriptionOverlayLayout.liveCaption(text, limit: Self.displayLimit)
-                )
-                .font(.callout)
-                .foregroundStyle(text.isEmpty ? .secondary : .primary)
-                .lineLimit(nil)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, Self.fadeHeight)
-                .id(Self.bottom)
-            }
-            .scrollIndicators(.automatic)
-            // Earlier words fade out under the header instead of being cut off.
-            .mask {
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: Self.fadeHeight)
-                    Rectangle()
+    private struct Preview {
+        let words: AttributedString
+        let truncated: Bool
+        let provisional: Bool
+
+        init(text: String, confirmed: String) {
+            let caption = TranscriptionOverlayLayout.liveCaption(text, limit: LiveTranscript.displayLimit)
+            truncated = caption != text
+            var words = AttributedString(caption)
+            let provisionalCount = max(0, text.utf8.count - confirmed.utf8.count)
+            provisional = provisionalCount > 0
+            if provisional {
+                let suffix = String(decoding: caption.utf8.suffix(provisionalCount), as: UTF8.self)
+                if let range = words.range(of: suffix, options: .backwards) {
+                    words[range].inlinePresentationIntent = .emphasized
+                    words[range].foregroundColor = .secondary
                 }
             }
-            .onAppear {
-                proxy.scrollTo(Self.bottom, anchor: .bottom)
-            }
-            .onChange(of: text) {
-                proxy.scrollTo(Self.bottom, anchor: .bottom)
+            self.words = words
+        }
+    }
+
+    var body: some View {
+        let preview = reading ?? Preview(text: text, confirmed: confirmedText)
+        ScrollViewReader { proxy in
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    if isFallback {
+                        Text("Confirmed · audio sent after Stop")
+                    } else if preview.words.characters.isEmpty {
+                        Text("Live transcript")
+                    } else {
+                        Text(preview.provisional ? "Italics are provisional" : "Confirmed text")
+                    }
+                    if preview.truncated { Text("· Preview shortened") }
+                    Spacer()
+                    if reading != nil {
+                        Button("Jump to live") {
+                            reading = nil
+                            proxy.scrollTo(Self.bottom, anchor: .bottom)
+                        }
+                        .buttonStyle(.link)
+                        .accessibilityIdentifier("jump-to-live")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(height: 18)
+                GeometryReader { viewport in
+                    ScrollView(.vertical) {
+                        Text(preview.words.characters.isEmpty ? AttributedString("Words appear here as you speak.") : preview.words)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .id(Self.bottom)
+                            .onGeometryChange(for: CGRect.self) { geometry in
+                                geometry.frame(in: .named(Self.bottom))
+                            } action: { frame in
+                                defer { previousFrame = frame }
+                                if frame.maxY <= viewport.size.height + 1 {
+                                    reading = nil
+                                } else if frame.height == previousFrame.height && frame.minY > previousFrame.minY + 0.5 {
+                                    // Freeze the preview as well as its offset: even trimming old words must not move it.
+                                    reading = preview
+                                } else if reading == nil && frame.height != previousFrame.height {
+                                    proxy.scrollTo(Self.bottom, anchor: .bottom)
+                                }
+                            }
+                    }
+                    .coordinateSpace(name: Self.bottom)
+                    .accessibilityLabel("Live transcript")
+                    .accessibilityIdentifier("live-transcript")
+                }
             }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Live transcript")
-        .accessibilityValue(text)
-        .accessibilityIdentifier("live-transcript")
     }
 
     private static let bottom = "live-transcript-end"
-    private static let fadeHeight: CGFloat = 16
 }
 
 private struct MeetingInsightsView: View {
-    let insights: [MeetingInsight]
-    let highlightedIDs: Set<String>
-    let isAnalyzing: Bool
-    let error: String?
-    let copyMarkdown: () -> Void
-    let deleteInsight: (String) -> Void
+    @ObservedObject var controller: TranscriptionController
+    @ObservedObject var presentation: TranscriptionOverlayPresentation
 
     var body: some View {
+        let insights = controller.meetingInsights
+        let error = controller.meetingHelperError
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "person.2.fill")
                     .foregroundStyle(Color.accentColor)
-                Text("Meeting helper")
+                Text(controller.isLiveTranscriptionActive ? "Meeting notes" : "Meeting notes · paused")
                     .font(.headline)
                 Spacer()
-                if isAnalyzing {
+                if controller.meetingHelperIsAnalyzing {
                     ProgressView()
                         .controlSize(.mini)
                         .accessibilityLabel("Analyzing meeting transcript")
                 }
-                Button(action: copyMarkdown) {
-                    Image(systemName: "doc.on.doc")
+                if controller.canUndoMeetingDeletion {
+                    Button("Undo", action: controller.undoMeetingDeletion)
+                        .keyboardShortcut("z", modifiers: .command)
+                        .accessibilityLabel("Undo deletion of meeting item")
                 }
-                .buttonStyle(.borderless)
-                .disabled(insights.isEmpty)
-                .help("Copy meeting insights as Markdown")
-                .accessibilityLabel("Copy meeting insights as Markdown")
-                .accessibilityIdentifier("copy-meeting-insights")
+                Button("Copy notes", action: controller.copyMeetingInsightsAsMarkdown)
+                    .buttonStyle(.borderless)
+                    .disabled(insights.isEmpty)
+                    .help("Copy meeting insights as Markdown")
+                    .accessibilityLabel("Copy meeting insights as Markdown")
+                    .accessibilityIdentifier("copy-meeting-insights")
             }
 
-            ScrollView(.vertical) {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if insights.isEmpty {
-                        Text(error ?? "Decisions, action items, and open questions will appear here.")
-                            .font(.caption)
-                            .foregroundStyle(error == nil ? Color.secondary : Color.orange)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
+            GeometryReader { viewport in
+                let height = viewport.size.height
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if insights.isEmpty && error == nil {
+                            Text("Decisions, action items, and open questions will appear here.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(MeetingInsightKind.displayOrder, id: \.self) { kind in
                             let items = insights.filter { $0.kind == kind }
                             if !items.isEmpty {
@@ -763,8 +852,11 @@ private struct MeetingInsightsView: View {
                                     ForEach(items.openFirst) { item in
                                         MeetingInsightRow(
                                             item: item,
-                                            isHighlighted: highlightedIDs.contains(item.id),
-                                            delete: { deleteInsight(item.id) }
+                                            isHighlighted: controller.highlightedMeetingInsightIDs.contains(item.id),
+                                            viewportHeight: height,
+                                            panelVisible: presentation.panelIsVisible && !presentation.isHidden,
+                                            seen: { controller.markMeetingInsightSeen(id: item.id) },
+                                            delete: { controller.deleteMeetingInsight(id: item.id) }
                                         )
                                     }
                                 }
@@ -778,9 +870,10 @@ private struct MeetingInsightsView: View {
                         }
                     }
                 }
+                .coordinateSpace(name: "meeting-viewport")
+                .scrollIndicators(.visible)
+                .accessibilityIdentifier("meeting-insights")
             }
-            .scrollIndicators(.visible)
-            .accessibilityIdentifier("meeting-insights")
         }
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
@@ -790,8 +883,12 @@ private struct MeetingInsightsView: View {
 private struct MeetingInsightRow: View {
     let item: MeetingInsight
     let isHighlighted: Bool
+    let viewportHeight: CGFloat
+    let panelVisible: Bool
+    let seen: () -> Void
     let delete: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var inViewport = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -831,57 +928,66 @@ private struct MeetingInsightRow: View {
             in: RoundedRectangle(cornerRadius: 6)
         )
         .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: isHighlighted)
-    }
-}
-
-private struct RefinementProgressIndicator: View {
-    let isRefining: Bool
-
-    var body: some View {
-        HStack(spacing: 6) {
-            ProgressView()
-                .controlSize(.small)
-            Image(systemName: "sparkles")
-                .font(.body)
-                .foregroundStyle(Color.accentColor)
+        .onGeometryChange(for: Bool.self) { geometry in
+            let frame = geometry.frame(in: .named("meeting-viewport"))
+            let visibleHeight = min(viewportHeight, frame.maxY) - max(0, frame.minY)
+            return visibleHeight > 0 && visibleHeight >= min(frame.height, viewportHeight) / 2
+        } action: { inViewport = $0 }
+        .task(id: panelVisible && inViewport ? item : nil) {
+            if panelVisible && inViewport && !Task.isCancelled { seen() }
         }
-        .frame(width: 54)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            isRefining
-                ? "Refining transcription with Luna"
-                : "Transcribing with refinement enabled"
-        )
-    }
-}
-
-private struct PanelDragHandle: View {
-    var body: some View {
-        ZStack {
-            Image(systemName: "circle.grid.2x2.fill")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
-            WindowDragArea()
-        }
-        .frame(width: 10, height: 34)
-        .help("Drag to move the transcription panel")
-        .accessibilityLabel("Move transcription panel")
     }
 }
 
 private struct WindowDragArea: NSViewRepresentable {
+    let clicked: () -> Void
+
     func makeNSView(context: Context) -> NSView {
         let view = DragView()
         view.identifier = NSUserInterfaceItemIdentifier("recording-hud-drag-area")
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? DragView)?.clicked = clicked
+    }
 
     private final class DragView: NSView {
+        var clicked: (() -> Void)?
+        private var start: NSPoint?
+        private var origin = NSPoint.zero
+        private var moved = false
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
         override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
+            guard let window else { return }
+            start = window.convertPoint(toScreen: event.locationInWindow)
+            origin = window.frame.origin
+            moved = false
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let window, let start else { return }
+            let point = window.convertPoint(toScreen: event.locationInWindow)
+            let dx = point.x - start.x
+            let dy = point.y - start.y
+            guard moved || hypot(dx, dy) >= 3 else { return }
+            moved = true
+            window.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard start != nil, let window else { return }
+            start = nil
+            if moved, let screen = window.screen ?? NSScreen.main {
+                window.setFrame(TranscriptionOverlayLayout.frame(
+                    resizing: window.frame, to: window.frame.size, within: screen.visibleFrame
+                ), display: true)
+            } else if bounds.contains(convert(event.locationInWindow, from: nil)) {
+                clicked?()
+            }
         }
 
         override func resetCursorRects() {
@@ -988,17 +1094,17 @@ private struct SoundBars: View {
 }
 
 enum SoundWaveform {
-    static let barCount = 17
+    static let barCount = 7
     static let barWidth: CGFloat = 2
     static let barSpacing: CGFloat = 2
 
     static func height(for index: Int, level: Double, time: TimeInterval, reduceMotion: Bool) -> CGFloat {
         let position = Double(index) / Double(barCount - 1)
         let envelope = 0.35 + 0.65 * pow(sin(position * .pi), 0.7)
-        let energy = pow(min(1, max(0, (level - 0.04) * 2.6)), 0.65)
+        let energy = min(1, max(0, level))
         let wave = reduceMotion ? 0.8 :
             0.25 + 0.5 * abs(sin(Double(index) * 0.68 - time * 11))
                 + 0.25 * abs(sin(Double(index) * 1.17 + time * 17))
-        return 3 + 31 * envelope * (0.04 + 0.96 * energy) * wave
+        return 3 + 23 * envelope * energy * wave
     }
 }

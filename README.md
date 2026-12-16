@@ -49,33 +49,22 @@ resilient recordings and produces refined Markdown.
 
 ### Mac quick transcription
 
-Press the configurable global shortcut—**Shift-Command-Space** by default—or choose
-**Start Quick Transcription** from the menu-bar panel. Stopping releases the
-microphone before the authenticated request begins, so another recording can start
-while earlier audio is transcribing. Cancel deletes the local recording without
-sending it.
+Press **Shift-Command-Space** to start, speak when recording begins, then press
+the same shortcut to stop. Customize or disable the shortcut in Settings.
+The menu-bar app also offers Start and Stop, including when the HUD is hidden.
+Stopping releases the microphone before processing, so you can dictate again immediately.
 
-Recording starts with a minimized HUD showing a 17-bar, audio-reactive waveform,
-icon-labeled **Refine with Luna** and **Meeting helper** switches, and a small
-**Stop** button. Meeting helper is off by default. Click the waveform to expand it to the
-full HUD, which adds an elapsed **MM:SS** timer, **Cancel**, and a minimize control.
-Both switches stay visible in both layouts; hover over either icon to see what it does.
-Drag the dotted grip to move the HUD, including while minimized. When expanded,
-drag the bottom-right resize handle to resize the whole HUD and give meeting decisions,
-actions, and open questions more room. Your chosen size is retained when you minimize
-and reopen the HUD.
-Use the menu-bar icon button in the compact HUD to hide it while recording continues,
-then choose **Show Recording HUD** in the menu-bar menu to restore it. Both actions
-take effect immediately without waiting for transcription or Meeting helper updates.
-The timer tracks
-recorded audio from the beginning and keeps counting while minimized. Processing
-and errors automatically use the expanded HUD.
+The compact HUD shows audio level, elapsed recording time, recent words, Luna,
+Meeting helper and Stop. Use the waveform or chevron to expand the HUD for
+the transcript, delivery target and recording controls. Drag to reposition it
+or resize the expanded view. Scroll back to read earlier words and use **Jump to live**
+to resume following speech. Hiding the HUD does not stop recording. **Discard recording**
+asks before deleting local audio; it cannot recall audio already streamed.
 
-With **Show live transcription while recording** enabled in Settings (the default),
+With **Stream audio for live transcription** enabled in Settings (the default),
 words appear while you speak. The Mac streams 16 kHz PCM audio through the API's
 authenticated WebSocket relay to MAI-Transcribe-2-Streaming, a public-preview model.
-The minimized HUD widens to show the latest words, and the expanded HUD shows the
-full transcript as it scrolls. Stop saves the confirmed live text with
+Stop saves the confirmed live text with
 `POST /v1/dictation/transcripts`, applying the same optional Luna refinement, without
 uploading the audio. If live dictation is off, unavailable, or refused, or the live
 transcript is incomplete or empty, Stop uploads the local recording as before.
@@ -90,10 +79,13 @@ refine one, or resolve one as answered, done, or superseded. Analyses run one at
 and independently of the live audio stream, so each sees the minutes the previous one
 produced. The expanded HUD groups items into a scrollable area, lists open items first,
 and briefly highlights new or changed rows; the minimized HUD shows a badge when items
-change. The helper header copies the minutes to the clipboard as grouped Markdown, with
-action items as checkboxes, and each row has an immediate delete action; deleted items
-are not suggested again. Analysis failures stay inline in the helper section and never
-interrupt streaming transcription. The API does not persist meeting text or items.
+change. Meeting helper is off by default. With it enabled at Stop, results go
+to history instead of automatically replacing the clipboard or inserting text.
+Choose **Copy notes** for the grouped Markdown checklist or **Copy transcript**
+for the transcript. Notes finish independently of the next recording and stay on
+this Mac for at most 48 hours, until the transcript is deleted, or until sign-out.
+Incomplete notes are marked **Partial notes**. These are different from a new
+cloud summary generated with the wand.
 
 ```mermaid
 flowchart LR
@@ -115,9 +107,10 @@ flowchart LR
     Choice -->|No| Store["Store private transcript blob<br/>+ Table metadata; 48-hour expiry"]
     Luna --> Store
     Store --> Response["Return transcript"]
-    Response --> Clipboard["Copy to clipboard"]
-    Clipboard --> Paste["Paste at saved cursor<br/>when enabled"]
-    Response --> Notice["macOS notification"]
+    Response --> History["History on Mac"]
+    History -->|Ordinary dictation, no conflict| Clipboard["Copy to clipboard"]
+    Clipboard -->|Enabled, same field and selection| Paste["Insert text"]
+    History -->|Meeting| Notes["Copy notes or transcript manually"]
 ```
 
 The direct Mac request does not upload audio to Blob Storage. The API temporarily converts
@@ -132,9 +125,13 @@ failure does not discard the transcription. Failed Mac recordings remain in
 the saved path. Audio is deleted only after a successful response with any requested
 refinement confirmed, or when the user cancels an active recording.
 
-The successful response triggers clipboard delivery and, by default, inserts the
-text at the cursor in the app that was active when recording started. Direct paste
-can be disabled in Mac settings. Web PubSub is not required for this immediate path.
+Direct insertion requires Accessibility permission and an unchanged, identifiable
+text field and selection. VoicePrompt never switches back to a different app.
+**Copied · ⌘V** means paste manually. For a changed target, newer dictation,
+clipboard conflict or unconfirmed insertion, check the destination and use history.
+Routine Mac dictation does not post a system notification. Failed jobs appear
+under **On This Mac · Needs Attention** with retry and file recovery actions.
+Web PubSub is not required for this immediate path.
 
 In the Mac history menu, the wand button beside a transcript's trash button calls
 `POST /v1/transcripts/{id}/summarize`. The existing `gpt-6-sol` Foundry deployment

@@ -40,18 +40,34 @@ private actor MacCredentials: CredentialProvider {
 @MainActor
 private final class MemoryClipboard: ClipboardWriting {
     var values: [String] = []
-    func copy(_ text: String) { values.append(text) }
+    var acceptsWrites = true
+    var changeCount: Int { values.count }
+    var string: String? { values.last }
+    func copy(_ text: String) {
+        if acceptsWrites { values.append(text) }
+    }
 }
 
 @MainActor
 private final class MemoryTextPaster: TextPasting {
-    var captureCount = 0
-    var pasteCount = 0
-    var result = TextPasteResult.pasted
-    func captureTarget() { captureCount += 1 }
-    func pasteFromClipboard() async -> TextPasteResult {
-        pasteCount += 1
-        return result
+    var field = "Notes.body"
+    var selection = 0
+    var confirmsInsertion = true
+    var hasPermission = true
+    private(set) var inserted: [String: String] = [:]
+    var pasteCount: Int { inserted.count }
+
+    func captureTarget() -> TextPasteTarget {
+        guard hasPermission else { return .permissionRequired }
+        guard !field.isEmpty else { return .noTarget }
+        let original = field
+        let cursor = selection
+        return .field(name: String(field.prefix { $0 != "." }), isCurrent: {
+            self.field == original && self.selection == cursor
+        }, insert: { text in
+            self.inserted[original, default: ""] += text
+            return self.confirmsInsertion
+        })
     }
 }
 
@@ -113,6 +129,8 @@ private actor TestQuickRecorder: QuickRecording {
         await callbacks[session](.init(level: 0.5, duration: duration))
     }
 
+    func resume() async throws {}
+
     /// Delivers 16 kHz mono PCM16 as if the microphone had just captured it.
     func capture(seconds: Double, session: Int = 0) {
         let samples = Int(seconds * 16_000)
@@ -126,14 +144,11 @@ private actor TestQuickRecorder: QuickRecording {
 
     func stop() throws -> QuickRecordingEngine.Result {
         if failsToStop { throw QuickRecordingEngine.RecordingError.notRecording }
-        let directory = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appending(path: "build/QuickRecordingTests", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appending(path: "\(UUID()).m4a")
+        let id = UUID()
+        let url = FileManager.default.temporaryDirectory.appending(path: "\(id).m4a")
         try Data("test-audio".utf8).write(to: url)
         let recording = QuickRecordingEngine.Result(
-            sessionID: UUID(), fileURL: url, durationMilliseconds: 65_000
+            sessionID: id, fileURL: url, durationMilliseconds: 65_000
         )
         recordings.append(recording)
         return recording
@@ -257,8 +272,10 @@ struct CompletionSynchronizerTests {
         let suite: String
     }
 
-    private func harness(signInFails: Bool = false, pollInterval: Duration = .seconds(60)) -> Harness {
-        let suite = "voiceprompt-mac-tests-\(UUID())"
+    private func harness(
+        signInFails: Bool = false, pollInterval: Duration = .seconds(60),
+        suite: String = "voiceprompt-mac-tests-\(UUID())"
+    ) -> Harness {
         let defaults = UserDefaults(suiteName: suite)!
         let credentials = MacCredentials()
         let events = TestEvents()
@@ -287,13 +304,13 @@ struct CompletionSynchronizerTests {
 
     private func transcript(
         id: UUID = UUID(), markdown: String = "A cloud transcript", refined: Bool? = nil,
-        kind: String? = nil, sourceID: UUID? = nil
+        kind: String? = nil, sourceID: UUID? = nil, sessionID: UUID = UUID(), createdAt: Date = Date()
     ) -> String {
         let formatter = ISO8601DateFormatter()
         return """
-        {"id":"\(id)","session_id":"\(UUID())",
-        "created_at":"\(formatter.string(from: Date()))",
-        "expires_at":"\(formatter.string(from: Date().addingTimeInterval(48 * 60 * 60)))",
+        {"id":"\(id)","session_id":"\(sessionID)",
+        "created_at":"\(formatter.string(from: createdAt))",
+        "expires_at":"\(formatter.string(from: createdAt.addingTimeInterval(48 * 60 * 60)))",
         "markdown":"\(markdown)"\(refined.map { ",\"refined\":\($0)" } ?? "")
         \(kind.map { ",\"kind\":\"\($0)\"" } ?? "")
         \(sourceID.map { ",\"source_transcript_id\":\"\($0)\"" } ?? "")}
@@ -323,9 +340,11 @@ struct CompletionSynchronizerTests {
     @Test func missingMicrosoftLoginIsNotReportedAsGenericOffline() async {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        #expect(!h.sync.requiresSignIn)
         await h.credentials.setSignedIn(false)
         HTTPStub.shared.configure([])
         await h.sync.start()
+        #expect(h.sync.requiresSignIn)
         #expect(h.sync.status == "Sign in required")
         #expect(h.sync.lastError?.contains("on this Mac") == true)
         #expect(HTTPStub.shared.recordedRequests.isEmpty)
@@ -344,6 +363,8 @@ struct CompletionSynchronizerTests {
     @Test func signInFetchesHistoryAndSignOutClearsItAndStopsEvents() async {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        var signedOut = false
+        h.sync.onSignOut = { signedOut = true }
         await h.credentials.setSignedIn(false)
         let item = transcript()
         HTTPStub.shared.configure([(200, "{\"items\":[\(item)]}"), (200, item)])
@@ -351,9 +372,14 @@ struct CompletionSynchronizerTests {
         await h.events.waitForConnection()
         #expect(h.sync.connected)
         #expect(h.sync.isSignedIn)
+        #expect(!h.sync.requiresSignIn)
         #expect(h.sync.history.count == 1)
         #expect(h.clipboard.values == ["A cloud transcript"])
+        let generation = h.sync.accountGeneration
         await h.sync.signOut()
+        #expect(signedOut)
+        #expect(h.sync.accountGeneration != generation)
+        #expect(h.sync.requiresSignIn)
         #expect(h.sync.history.isEmpty)
         #expect(!h.sync.connected)
         #expect(!h.sync.isSignedIn)
@@ -405,6 +431,41 @@ struct CompletionSynchronizerTests {
         #expect(h.clipboard.values == ["Newer record", fullText, fullText])
     }
 
+    @Test func deletingNewestDoesNotTurnAnAlreadySeenTranscriptIntoANewDelivery() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let a = transcript(markdown: "A")
+        let b = transcript(markdown: "B")
+        HTTPStub.shared.configure([(200, "{\"items\":[\(a),\(b)]}"), (200, a), (200, b)])
+        await h.sync.reconcile()
+        let newest = try #require(h.sync.history.first)
+        let remaining = newest.markdown == "A" ? b : a
+        HTTPStub.shared.configure([(204, ""), (200, "{\"items\":[\(remaining)]}"), (200, remaining)])
+        await h.sync.delete(newest)
+        h.clipboard.copy("User's new selection")
+        await h.sync.reconcile()
+        #expect(h.clipboard.values.last == "User's new selection")
+        #expect(h.notifications.count == 1)
+    }
+
+    @Test func outOfOrderPhoneDeliveryCannotReplaceANewerResult() async {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let newest = UUID()
+        let older = UUID()
+        HTTPStub.shared.configure([
+            (200, "{\"items\":[]}"),
+            (200, transcript(id: newest, markdown: "Newest")),
+            (200, transcript(id: older, markdown: "Older", createdAt: Date().addingTimeInterval(-120)))
+        ])
+        await h.sync.reconcile()
+        await h.sync.receiveCompletion(id: newest)
+        await h.sync.receiveCompletion(id: older)
+        #expect(h.sync.history.map(\.id) == [newest, older])
+        #expect(h.clipboard.values == ["Newest"])
+        #expect(h.notifications.count == 1)
+    }
+
     @Test func systemClipboardWritesTheCompleteMarkdownToThePasteboard() {
         let pasteboard = NSPasteboard(name: NSPasteboard.Name("voiceprompt-test-\(UUID())"))
         defer { pasteboard.releaseGlobally() }
@@ -420,12 +481,14 @@ struct CompletionSynchronizerTests {
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
         let record = try decodedTranscript(markdown: "Paste this text")
 
-        h.sync.prepareImmediateDelivery()
-        await h.sync.receiveImmediate(record)
+        let delivery = h.sync.prepareImmediateDelivery()
+        let message = await h.sync.receiveImmediate(record, delivery: delivery)
 
-        #expect(h.textPaster.captureCount == 1)
-        #expect(h.textPaster.pasteCount == 1)
+        #expect(delivery.targetDescription == "Paste into Notes")
+        #expect(message == nil)
+        #expect(h.textPaster.inserted == ["Notes.body": "Paste this text"])
         #expect(h.clipboard.values == ["Paste this text"])
+        #expect(h.notifications.count == 0)
     }
 
     @Test func immediateTranscriptCanDisableDirectPaste() async throws {
@@ -434,10 +497,10 @@ struct CompletionSynchronizerTests {
         h.defaults.set(false, forKey: "pasteQuickTranscription")
         let record = try decodedTranscript(markdown: "Copy only")
 
-        h.sync.prepareImmediateDelivery()
-        await h.sync.receiveImmediate(record)
+        let delivery = h.sync.prepareImmediateDelivery()
+        let message = await h.sync.receiveImmediate(record, delivery: delivery, paste: false)
 
-        #expect(h.textPaster.captureCount == 1)
+        #expect(message == .clipboard)
         #expect(h.textPaster.pasteCount == 0)
         #expect(h.clipboard.values == ["Copy only"])
     }
@@ -445,18 +508,185 @@ struct CompletionSynchronizerTests {
     @Test func immediateTranscriptReportsDirectPasteFailure() async throws {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
-        h.textPaster.result = .activationFailed
+        h.textPaster.confirmsInsertion = false
         let record = try decodedTranscript(markdown: "Copied after paste failure")
 
-        h.sync.prepareImmediateDelivery()
-        await h.sync.receiveImmediate(record)
+        let delivery = h.sync.prepareImmediateDelivery()
+        let message = await h.sync.receiveImmediate(record, delivery: delivery)
 
         #expect(h.clipboard.values == ["Copied after paste failure"])
         #expect(h.textPaster.pasteCount == 1)
-        #expect(h.sync.pasteError == TextPasteResult.activationFailed.failureMessage)
+        #expect(message == .history)
+        #expect(h.sync.pasteError != nil)
 
         h.sync.dismissPasteError()
         #expect(h.sync.pasteError == nil)
+    }
+
+    @Test(arguments: ["Notes.title", "Mail.subject"], [true, false])
+    func onlyTheNewestCaptureCanDeliver(to destination: String, newestFirst: Bool) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let first = try decodedTranscript(markdown: "A")
+        let second = try decodedTranscript(markdown: "B")
+        let a = h.sync.prepareImmediateDelivery()
+        h.textPaster.field = destination
+        let b = h.sync.prepareImmediateDelivery()
+
+        if newestFirst {
+            #expect(await h.sync.receiveImmediate(second, delivery: b) == nil)
+        }
+        h.textPaster.field = "Notes.body"
+        #expect(await h.sync.receiveImmediate(first, delivery: a) == .history)
+        if !newestFirst {
+            h.textPaster.field = destination
+            #expect(await h.sync.receiveImmediate(second, delivery: b) == nil)
+        }
+        #expect(h.textPaster.inserted == [destination: "B"])
+        #expect(h.clipboard.values == ["B"])
+        #expect(Set(h.sync.history.map(\.id)) == [first.id, second.id])
+    }
+
+    @Test(arguments: ["manual copy", "selection", "field", "closed", "missing", "write failure"])
+    func unsafeDeliveryStaysInHistory(_ conflict: String) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let record = try decodedTranscript(markdown: "Dictation")
+        if conflict == "missing" { h.textPaster.field = "" }
+        let delivery = h.sync.prepareImmediateDelivery()
+        switch conflict {
+        case "manual copy": h.sync.copy(try decodedTranscript(markdown: "Manual"))
+        case "selection": h.textPaster.selection = 4
+        case "field": h.textPaster.field = "Notes.title"
+        case "closed": h.textPaster.field = ""
+        case "write failure": h.clipboard.acceptsWrites = false
+        default: break
+        }
+
+        let message = await h.sync.receiveImmediate(record, delivery: delivery)
+
+        #expect(message == .history)
+        #expect(h.clipboard.values == (conflict == "manual copy" ? ["Manual"] : []))
+        #expect(h.textPaster.inserted.isEmpty)
+        #expect(h.sync.history.first?.id == record.id)
+        #expect(h.notifications.count == 0)
+    }
+
+    @Test func missingAccessibilityStillProvidesAVerifiedCopy() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.textPaster.hasPermission = false
+        let record = try decodedTranscript(markdown: "Dictation")
+        let delivery = h.sync.prepareImmediateDelivery()
+        let message = await h.sync.receiveImmediate(record, delivery: delivery)
+        #expect(delivery.targetDescription == "Clipboard only")
+        #expect(message == .clipboard)
+        #expect(h.sync.pasteError?.contains("Accessibility") == true)
+        #expect(h.clipboard.values == ["Dictation"])
+        #expect(h.textPaster.inserted.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func anUnfinishedLocalRequestIsHistoryOnlyAfterRestart(viaPush: Bool) async {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let id = UUID()
+        let sessionID = UUID()
+        let item = transcript(id: id, markdown: "Meeting or retry", sessionID: sessionID)
+        h.sync.beginProcessing(sessionID: sessionID)
+
+        let restarted = harness(suite: h.suite)
+        if viaPush {
+            HTTPStub.shared.configure([(200, "{\"items\":[]}"), (200, item)])
+            await restarted.sync.reconcile()
+            await restarted.sync.receiveCompletion(id: id)
+        } else {
+            HTTPStub.shared.configure([(200, "{\"items\":[\(item)]}"), (200, item)])
+            await restarted.sync.reconcile()
+        }
+        #expect(restarted.sync.history.map(\.id) == [id])
+        #expect(restarted.clipboard.values.isEmpty)
+        #expect(restarted.notifications.count == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func phoneDeliveryDuringLocalProcessingDoesNotStealTheClipboard(viaPush: Bool) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        HTTPStub.shared.configure([(200, "{\"items\":[]}")])
+        await h.sync.reconcile()
+        let local = try decodedTranscript(markdown: "Mac")
+        let phoneID = UUID()
+        let phone = transcript(id: phoneID, markdown: "Phone")
+        let delivery = h.sync.prepareImmediateDelivery()
+        h.sync.beginProcessing(sessionID: local.sessionID)
+        if viaPush {
+            HTTPStub.shared.configure([(200, phone)])
+            await h.sync.receiveCompletion(id: phoneID)
+        } else {
+            HTTPStub.shared.configure([(200, "{\"items\":[\(phone)]}"), (200, phone)])
+            await h.sync.reconcile()
+        }
+        #expect(h.sync.history.map(\.id) == [phoneID])
+        #expect(await h.sync.receiveImmediate(local, delivery: delivery) == nil)
+        h.sync.finishProcessing(delivery)
+        HTTPStub.shared.configure([(200, "{\"items\":[\(phone)]}"), (200, phone)])
+        await h.sync.reconcile()
+        #expect(h.textPaster.inserted == ["Notes.body": "Mac"])
+        #expect(h.clipboard.values == ["Mac"])
+        #expect(h.notifications.count == 0)
+
+        let nextID = UUID()
+        HTTPStub.shared.configure([(200, transcript(id: nextID, markdown: "New phone recording"))])
+        await h.sync.receiveCompletion(id: nextID)
+        #expect(h.clipboard.values == ["Mac", "New phone recording"])
+        #expect(h.notifications.count == 1)
+    }
+
+    @Test func phoneRequestInFlightCannotUndoANewerManualCopy() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let phoneID = UUID()
+        let phone = transcript(id: phoneID, markdown: "Phone")
+        HTTPStub.shared.configure([(200, "{\"items\":[]}"), (200, phone)])
+        await h.sync.reconcile()
+        await h.credentials.pauseAccess()
+        let push = Task { await h.sync.receiveCompletion(id: phoneID) }
+        await h.credentials.waitForPausedAccess()
+        h.sync.copy(try decodedTranscript(markdown: "Manual"))
+        await h.credentials.resumeAccess()
+        await push.value
+        #expect(h.sync.history.map(\.id) == [phoneID])
+        #expect(h.clipboard.values == ["Manual"])
+        #expect(h.notifications.count == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func lateLocalResponseCannotRestoreADeletedPush(remoteDeletion: Bool) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let id = UUID()
+        let sessionID = UUID()
+        let item = transcript(id: id, sessionID: sessionID)
+        HTTPStub.shared.configure([(200, "{\"items\":[]}"), (200, item)])
+        await h.sync.reconcile()
+        let delivery = h.sync.prepareImmediateDelivery()
+        h.sync.beginProcessing(sessionID: sessionID)
+        await h.sync.receiveCompletion(id: id)
+        let record = try #require(h.sync.history.first)
+        if remoteDeletion {
+            HTTPStub.shared.configure([(200, "{\"items\":[]}")])
+            await h.sync.reconcile()
+        } else {
+            HTTPStub.shared.configure([(204, "")])
+            await h.sync.delete(record)
+        }
+        await h.sync.receiveImmediate(record, delivery: delivery)
+        h.sync.finishProcessing(delivery)
+        #expect(h.sync.history.isEmpty)
+        #expect(h.clipboard.values.isEmpty)
+        #expect(h.textPaster.inserted.isEmpty)
+        #expect(h.notifications.count == 0)
     }
 
     @Test func cloudDeletionRemovesOnlySelectedRecordWithoutChangingClipboard() async throws {
@@ -487,6 +717,8 @@ struct CompletionSynchronizerTests {
         for status in [0, 401, 403, 503] {
             let h = harness()
             defer { h.defaults.removePersistentDomain(forName: h.suite) }
+            var removed: [UUID] = []
+            h.sync.onRemoveTranscript = { removed.append($0) }
             let item = transcript()
             HTTPStub.shared.configure([(200, "{\"items\":[\(item)]}"), (200, item)])
             await h.sync.reconcile(automaticallyCopyNewest: false)
@@ -497,12 +729,31 @@ struct CompletionSynchronizerTests {
             #expect(h.sync.deletionError?.contains("Could not delete") == true)
             #expect(h.sync.deletingTranscriptIDs.isEmpty)
             #expect(h.clipboard.values.isEmpty)
+            #expect(removed.isEmpty)
             if status == 401 { #expect(!h.sync.isSignedIn) }
             HTTPStub.shared.configure([(204, "")])
             await h.sync.delete(record)
             #expect(h.sync.history.isEmpty)
+            #expect(removed == [record.id])
             #expect(h.sync.deletionError == nil)
         }
+    }
+
+    @Test(arguments: [true, false])
+    func successfulReconciliationForgetsRemotelyRemovedMeetings(afterRestart: Bool) async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let record = try decodedTranscript(markdown: "Meeting")
+        #expect(await h.sync.receiveImmediate(record) == .history)
+        #expect(h.clipboard.values.isEmpty)
+        let sync = afterRestart ? harness(suite: h.suite).sync : h.sync
+        var removed: [UUID] = []
+        sync.onRemoveTranscript = { removed.append($0) }
+        HTTPStub.shared.configure([(503, "{}"), (200, "{\"items\":[]}")])
+        await sync.reconcile()
+        #expect(removed.isEmpty)
+        await sync.reconcile()
+        #expect(removed == [record.id])
     }
 
     @Test func processingCreatesSummaryRowWithoutCopyingOrReplacingOriginal() async throws {
@@ -867,17 +1118,19 @@ struct CompletionSynchronizerTests {
 
     private func transcriptionController(
         _ h: Harness, recorder: TestQuickRecorder, fileManager: FileManager = .default,
-        streamConnector: (any DictationStreamConnecting)? = nil, clock: TestClock? = nil
+        streamConnector: (any DictationStreamConnecting)? = nil, clock: TestClock? = nil,
+        recoveryDirectory: URL? = nil
     ) -> TranscriptionController {
         TranscriptionController(
             client: APIClient(
                 baseURL: URL(string: "https://voiceprompt.test/")!,
                 credentials: h.credentials, session: HTTPStub.session()
             ),
-            synchronizer: h.sync, clipboard: h.clipboard, defaults: h.defaults,
+            synchronizer: h.sync, defaults: h.defaults,
             recorder: recorder, fileManager: fileManager,
             streamConnector: streamConnector,
-            now: { clock?.now ?? Date() }
+            now: { clock?.now ?? Date() },
+            recoveryDirectory: recoveryDirectory ?? FileManager.default.temporaryDirectory.appending(path: h.suite)
         )
     }
 
@@ -905,6 +1158,152 @@ struct CompletionSynchronizerTests {
         let expected = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appending(path: "VoicePrompt/QuickRecordings", directoryHint: .isDirectory)
         #expect(TranscriptionController.recordingDirectory == expected)
+    }
+
+    @Test func sameShortcutStopsOnceAndAllowsANewCaptureBeforeDelivery() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        HTTPStub.shared.configure([(201, transcript(markdown: "Earlier dictation"))])
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder)
+        await h.credentials.pauseAccess()
+        await controller.toggleRecording()
+        #expect(controller.captureState == .listening)
+        await controller.toggleRecording()
+        #expect(controller.captureState == .idle)
+        await h.credentials.waitForPausedAccess()
+        await controller.toggleRecording()
+        #expect(controller.captureState == .listening)
+        await h.credentials.resumeAccess()
+        try await waitForTranscription(controller)
+        #expect(h.sync.history.map(\.markdown) == ["Earlier dictation"])
+        #expect(h.clipboard.values.isEmpty)
+        #expect(h.textPaster.pasteCount == 0)
+        #expect(h.notifications.count == 0)
+        #expect(await recorder.recordings.count == 1)
+        await controller.cancelListening()
+    }
+
+    @Test func retryAfterRestartUsesTheSameAudioAndDoesNotPasteIntoTheCurrentWindow() async throws {
+        let h = harness()
+        let recovery = FileManager.default.temporaryDirectory.appending(path: h.suite)
+        defer {
+            h.defaults.removePersistentDomain(forName: h.suite)
+            try? FileManager.default.removeItem(at: recovery)
+        }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        HTTPStub.shared.configure([(503, "{\"detail\":\"Unavailable\"}")])
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder)
+        await controller.startListening()
+        await controller.stopListening()
+        try await waitForTranscription(controller)
+        let recording = try #require(await recorder.recordings.first)
+        defer { try? FileManager.default.removeItem(at: recording.fileURL) }
+        h.defaults.set(true, forKey: QuickTranscriptionDefaults.refine)
+        let restarted = transcriptionController(h, recorder: TestQuickRecorder())
+        let pending = try #require(restarted.localRecordings.first)
+        #expect(pending.id == recording.sessionID)
+        HTTPStub.shared.configure([
+            (200, "{\"items\":[]}"),
+            (200, HTTPStub.recording(id: recording.sessionID, status: "failed")),
+            (201, transcript(markdown: "Recovered"))
+        ])
+        await restarted.retry(pending)
+        try await waitForTranscription(restarted)
+        #expect(restarted.localRecordings.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: recording.fileURL.path))
+        let request = try #require(HTTPStub.shared.recordedRequests.last)
+        #expect(request.value(forHTTPHeaderField: "X-Session-ID") == recording.sessionID.uuidString)
+        #expect(request.value(forHTTPHeaderField: "X-Refine") == "false")
+        #expect(HTTPStub.shared.recordedRequestBodies.last == Data("test-audio".utf8))
+        #expect(h.sync.history.map(\.markdown) == ["Recovered"])
+        #expect(h.clipboard.values.isEmpty)
+        #expect(h.textPaster.pasteCount == 0)
+    }
+
+    @Test func retryReusesTheSavedResultAfterAResponseWasLost() async throws {
+        let h = harness()
+        let recovery = FileManager.default.temporaryDirectory.appending(path: h.suite)
+        defer {
+            h.defaults.removePersistentDomain(forName: h.suite)
+            try? FileManager.default.removeItem(at: recovery)
+        }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        HTTPStub.shared.configure([(0, "")])
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(h, recorder: recorder)
+        await controller.startListening()
+        await controller.stopListening()
+        try await waitForTranscription(controller)
+        let pending = try #require(controller.localRecordings.first)
+        defer { try? FileManager.default.removeItem(at: pending.fileURL) }
+        let resultID = UUID()
+        let saved = transcript(id: resultID, markdown: "Already saved", sessionID: pending.id)
+        HTTPStub.shared.configure([(200, "{\"items\":[\(saved)]}"), (200, saved)])
+        await controller.retry(pending)
+        await controller.retry(pending)
+        try await waitForTranscription(controller)
+        #expect(HTTPStub.shared.recordedRequests.map(\.httpMethod) == ["GET", "GET"])
+        #expect(h.sync.history.map(\.id) == [resultID])
+        #expect(controller.localRecordings.isEmpty)
+        #expect(h.clipboard.values.isEmpty)
+    }
+
+    @Test func signedOutShortcutExplainsSignInBeforeOpeningTheMicrophone() async {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        let controller = transcriptionController(h, recorder: TestQuickRecorder())
+        await h.sync.signOut()
+        await controller.toggleRecording()
+        #expect(controller.captureState == .idle)
+        #expect(controller.requiresSignIn)
+        #expect(controller.lastError?.contains("Sign in") == true)
+    }
+
+    @Test func failedMeetingCanRecoverNotesAfterSignInAndRestart() async throws {
+        let h = harness()
+        let recovery = FileManager.default.temporaryDirectory.appending(path: h.suite)
+        defer {
+            h.defaults.removePersistentDomain(forName: h.suite)
+            try? FileManager.default.removeItem(at: recovery)
+        }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        h.defaults.set(true, forKey: QuickTranscriptionDefaults.meetingHelper)
+        HTTPStub.shared.configure([], byPath: [
+            "/v1/dictation/transcripts": [(401, "{}")],
+            "/v1/meeting/analyze": [(200, """
+            {"operations":[{"op":"add","kind":"action_item","text":"Review quote."}]}
+            """)]
+        ])
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(
+            h, recorder: recorder, streamConnector: TestDictationRelay(transcript: "Review quote.")
+        )
+        await controller.startListening()
+        await recorder.capture(seconds: 0.2)
+        await controller.stopListening()
+        try await waitForTranscription(controller)
+        let job = try #require(controller.localRecordings.first)
+        defer { try? FileManager.default.removeItem(at: job.fileURL) }
+        await controller.toggleRecording()
+        #expect(controller.captureState == .idle)
+        #expect(h.sync.requiresSignIn)
+        try await waitUntil { controller.notesStore.pending(for: job.id)?.state == .ready }
+
+        let restored = transcriptionController(h, recorder: TestQuickRecorder())
+        HTTPStub.shared.configure([], byPath: [
+            "/v1/transcripts": Array(repeating: (200, "{\"items\":[]}"), count: 3),
+            "/v1/sessions/\(job.id)": [(200, HTTPStub.recording(id: job.id, status: "failed"))],
+            "/v1/dictation/transcripts": [(201, transcript(markdown: "Review quote."))]
+        ])
+        await restored.retry(job)
+        try await waitForTranscription(restored)
+        let saved = try #require(h.sync.history.first)
+        #expect(restored.notesStore.notes(for: saved)?.items.map(\.text) == ["Review quote."])
+        #expect(h.clipboard.values.isEmpty)
+        await h.sync.stopMonitoring()
     }
 
     @Test(arguments: [500, 0])
@@ -973,7 +1372,7 @@ struct CompletionSynchronizerTests {
         #expect(controller.captureState == .idle)
         #expect(h.clipboard.values == ["Completed recording"])
         #expect(h.textPaster.pasteCount == 1)
-        #expect(h.notifications.count == 1)
+        #expect(h.notifications.count == 0)
     }
 
     @Test(arguments: [Bool?.none, Bool?.some(false)])
@@ -1016,7 +1415,9 @@ struct CompletionSynchronizerTests {
         #expect(controller.lastError?.contains("could not be deleted") == true)
         #expect(controller.lastError?.contains("Audio saved at: \(recording.fileURL.path)") == true)
         #expect(h.clipboard.values == ["A cloud transcript"])
-        #expect(h.notifications.count == 1)
+        #expect(h.notifications.count == 0)
+        #expect(controller.localRecordings.first?.canRetry == false)
+        #expect(controller.localRecordings.first?.cleanupOnly == true)
         controller.dismissError()
         await controller.startListening()
         await controller.cancelListening()
@@ -1045,7 +1446,8 @@ struct CompletionSynchronizerTests {
 
         #expect(controller.captureState == .listening)
         #expect(controller.recordingTime == "00:12")
-        #expect(controller.lastError?.contains(recording.fileURL.path) == true)
+        #expect(controller.lastError == nil)
+        #expect(controller.localRecordings.first?.fileURL == recording.fileURL)
         await controller.cancelListening()
         #expect(controller.captureState == .idle)
         #expect(controller.recordingTime == "00:00")
@@ -1237,8 +1639,8 @@ struct CompletionSynchronizerTests {
               {"op":"resolve","id":"Q1","status":"answered","note":"Deleted items stay deleted"}
             ]}
             """),
-            (201, transcript(markdown: "We decided to ship Friday.")),
-        ])
+            (200, "{\"operations\":[]}"),
+        ], byPath: ["/v1/dictation/transcripts": [(201, transcript(markdown: "We decided to ship Friday."))]])
         let relay = TestDictationRelay(transcript: "We decided to ship Friday.")
         let recorder = TestQuickRecorder(failsToStop: false)
         let clock = TestClock()
@@ -1267,7 +1669,8 @@ struct CompletionSynchronizerTests {
             """
         ])
         controller.deleteMeetingInsight(id: "Q1")
-        controller.markMeetingInsightsSeen()
+        controller.markMeetingInsightSeen(id: "D1")
+        controller.markMeetingInsightSeen(id: "A1")
         #expect(controller.meetingInsights.map(\.id) == ["D1", "A1"])
 
         clock.now += 30
@@ -1283,11 +1686,12 @@ struct CompletionSynchronizerTests {
         #expect(controller.unreadMeetingInsights == 2)
         await controller.stopListening()
         try await waitForTranscription(controller)
+        let saved = try #require(h.sync.history.first)
+        try await waitUntil { controller.notesStore.notes(for: saved)?.state == .ready }
 
         let requests = HTTPStub.shared.recordedRequests
-        #expect(requests.map { $0.url?.path } == [
-            "/v1/meeting/analyze", "/v1/meeting/analyze", "/v1/dictation/transcripts",
-        ])
+        #expect(requests.filter { $0.url?.path == "/v1/meeting/analyze" }.count == 3)
+        #expect(requests.filter { $0.url?.path == "/v1/dictation/transcripts" }.count == 1)
         let first = try #require(
             JSONSerialization.jsonObject(with: HTTPStub.shared.recordedRequestBodies[0]) as? [String: Any]
         )
@@ -1307,7 +1711,40 @@ struct CompletionSynchronizerTests {
             ["id": "D1", "kind": "decision", "status": "open", "text": "Ship Friday."],
             ["id": "A1", "kind": "action_item", "status": "open", "text": "Prepare release notes."],
         ])
-        #expect(h.clipboard.values.last == "We decided to ship Friday.")
+        #expect(controller.notesStore.notes(for: saved)?.items.map(\.id) == ["D1", "A1"])
+        #expect(h.clipboard.values.count == 1)
+        #expect(h.textPaster.pasteCount == 0)
+    }
+
+    @Test func lastConfirmedSentenceBelongsToStoppedMeetingEvenDuringNewCapture() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        h.defaults.set(true, forKey: QuickTranscriptionDefaults.meetingHelper)
+        HTTPStub.shared.configure([], byPath: [
+            "/v1/dictation/transcripts": [(201, transcript(markdown: "Send the budget."))],
+            "/v1/meeting/analyze": [(200, """
+            {"operations":[{"op":"add","kind":"action_item","text":"Send the budget."}]}
+            """)]
+        ])
+        let recorder = TestQuickRecorder(failsToStop: false)
+        let controller = transcriptionController(
+            h, recorder: recorder, streamConnector: TestDictationRelay(transcript: "Send the budget.")
+        )
+        await controller.startListening()
+        await recorder.capture(seconds: 0.25)
+        await controller.stopListening()
+        await controller.startListening()
+        try await waitForTranscription(controller)
+        let transcript = try #require(h.sync.history.first)
+        try await waitUntil { controller.notesStore.notes(for: transcript)?.state == .ready }
+        #expect(controller.notesStore.notes(for: transcript)?.items.map(\.text) == ["Send the budget."])
+        #expect(controller.meetingInsights.isEmpty)
+        #expect(controller.captureState == .listening)
+        #expect(h.clipboard.values.isEmpty)
+        await controller.cancelListening()
+        await h.sync.signOut()
+        #expect(controller.notesStore.notes(for: transcript) == nil)
     }
 
     @Test(arguments: [true, false])
@@ -1437,6 +1874,7 @@ struct CompletionSynchronizerTests {
         })
         defer { panel.orderOut(nil) }
         #expect(panel.isVisible)
+        #expect(panel.allowsToolTipsWhenApplicationIsInactive)
 
         if expanded { presentation.setMinimized(false) }
         for _ in 0..<3 {
@@ -1451,18 +1889,20 @@ struct CompletionSynchronizerTests {
         presentation.setHidden(true)
         controller.show(NSError(domain: "HUDVisibilityTests", code: 1))
         overlay.update()
-        #expect(panel.isVisible)
-        #expect(!presentation.isHidden)
-        #expect(!presentation.isMinimized)
+        #expect(!panel.isVisible)
+        #expect(presentation.isHidden)
 
         controller.dismissError()
         overlay.update()
-        presentation.setHidden(true)
-        #expect(!panel.isVisible)
         await controller.cancelListening()
         overlay.update()
         #expect(!panel.isVisible)
+        await controller.startListening()
+        overlay.update()
         #expect(!presentation.isHidden)
+        #expect(panel.isVisible)
+        #expect(panel.frame.size == NSSize(width: 440, height: 60))
+        await controller.cancelListening()
     }
 
     @Test(arguments: [0, 1, 2])
@@ -1602,8 +2042,8 @@ struct CompletionSynchronizerTests {
         #expect(panel.frame.size == enlarged)
         controller.show(NSError(domain: "HUDResizeTests", code: 1))
         overlay.update()
-        #expect(!resizingPanel.allowsUserResize)
-        #expect(panel.frame.size == TranscriptionOverlayLayout.errorSize)
+        #expect(resizingPanel.allowsUserResize)
+        #expect(panel.frame.size == enlarged)
         panel.orderOut(nil)
         controller.dismissError()
         overlay.update()
@@ -1611,11 +2051,62 @@ struct CompletionSynchronizerTests {
         await controller.cancelListening()
     }
 
-    @Test func hudRendersAtItsCompactAndOriginalExpandedSizes() async throws {
+    @Test func meetingHUDMarksOnlyVisibleChangesAsRead() async throws {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
         h.defaults.set(false, forKey: "quickTranscriptionShortcutEnabled")
+        h.defaults.set(true, forKey: QuickTranscriptionDefaults.meetingHelper)
+        let items = (1...14).map {
+            #"{"op":"add","kind":"action_item","text":"Check release step \#($0) with the team."}"#
+        }
+        HTTPStub.shared.configure([(200, "{\"operations\":[\(items.joined(separator: ","))]}")])
         let recorder = TestQuickRecorder()
+        let words = "Let's review every step in the release checklist."
+        let controller = transcriptionController(
+            h, recorder: recorder, streamConnector: TestDictationRelay(hypothesis: words, transcript: words)
+        )
+        let shortcut = GlobalShortcutManager(defaults: h.defaults) {}
+        let presentation = TranscriptionOverlayPresentation()
+        let existing = NSApp.windows
+        let overlay = TranscriptionOverlayController(controller: controller, shortcut: shortcut, presentation: presentation)
+        await controller.startListening()
+        await recorder.capture(seconds: 31)
+        try await waitUntil { controller.unreadMeetingInsights == items.count }
+        overlay.update()
+        let panel = try #require(NSApp.windows.first { window in
+            window is TranscriptionPanel && !existing.contains { $0 === window }
+        })
+        defer { panel.orderOut(nil) }
+        #expect(panel.frame.size == NSSize(width: 440, height: 60))
+        #expect(controller.unreadMeetingInsights == items.count)
+        presentation.setMinimized(false)
+        try await waitUntil { controller.unreadMeetingInsights < items.count }
+        let remaining = controller.unreadMeetingInsights
+        #expect(remaining > 0)
+        for appearance in [ColorScheme.light, .dark] {
+            let view = TranscriptionOverlay(controller: controller, shortcut: shortcut, presentation: presentation)
+            try recordHUD(view, size: TranscriptionOverlayLayout.meetingExpandedSize,
+                          appearance: appearance, name: "meeting")
+        }
+        func scrollViews(in view: NSView) -> [NSScrollView] {
+            if let scroll = view as? NSScrollView { return [scroll] }
+            return view.subviews.flatMap { scrollViews(in: $0) }
+        }
+        let content = try #require(panel.contentView)
+        let notes = try #require(scrollViews(in: content).max { $0.frame.height < $1.frame.height })
+        let document = try #require(notes.documentView)
+        document.scrollToVisible(NSRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1))
+        try await waitUntil { controller.unreadMeetingInsights < remaining }
+        await controller.cancelListening()
+    }
+
+    @Test func hudRendersAtItsCompactAndExpandedSizesAndCollapsesForProcessing() async throws {
+        let h = harness()
+        defer { h.defaults.removePersistentDomain(forName: h.suite) }
+        h.defaults.set(false, forKey: "quickTranscriptionShortcutEnabled")
+        h.defaults.set(false, forKey: QuickTranscriptionDefaults.refine)
+        HTTPStub.shared.configure([(201, transcript(markdown: "After Stop"))])
+        let recorder = TestQuickRecorder(failsToStop: false)
         let controller = transcriptionController(h, recorder: recorder)
         let shortcut = GlobalShortcutManager(defaults: h.defaults) {}
         let presentation = TranscriptionOverlayPresentation()
@@ -1628,31 +2119,23 @@ struct CompletionSynchronizerTests {
                 let view = TranscriptionOverlay(
                     controller: controller, shortcut: shortcut, presentation: presentation
                 )
-                .environment(\.colorScheme, colorScheme)
-                let expected = minimized
-                    ? TranscriptionOverlayLayout.minimizedSize : TranscriptionOverlayLayout.expandedSize
-                let hostingView = NSHostingView(rootView: view)
-                hostingView.appearance = NSAppearance(named: colorScheme == .light ? .aqua : .darkAqua)
-                let window = NSWindow(
-                    contentRect: NSRect(origin: .zero, size: expected),
-                    styleMask: [.borderless], backing: .buffered, defer: false
-                )
-                window.contentView = hostingView
-                hostingView.layoutSubtreeIfNeeded()
-                #expect(hostingView.fittingSize == expected)
-                let bitmap = try #require(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
-                hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
-                let data = try #require(bitmap.representation(using: .png, properties: [:]))
-                Attachment.record(
-                    data,
-                    named: "hud-\(minimized ? "minimized" : "expanded")-\(colorScheme == .light ? "light" : "dark").png"
+                try recordHUD(
+                    view, size: minimized ? NSSize(width: 440, height: 60) : TranscriptionOverlayLayout.expandedSize,
+                    appearance: colorScheme, name: minimized ? "minimized" : "expanded"
                 )
             }
         }
-        await controller.cancelListening()
+        await controller.stopListening()
+        presentation.update(captureState: controller.captureState, hasError: false)
+        #expect(controller.activeTranscriptions == 1)
+        for appearance in [ColorScheme.light, .dark] {
+            let view = TranscriptionOverlay(controller: controller, shortcut: shortcut, presentation: presentation)
+            try recordHUD(view, size: NSSize(width: 440, height: 60), appearance: appearance, name: "processing")
+        }
+        try await waitUntil { controller.activeTranscriptions == 0 }
     }
 
-    @Test func liveHUDShowsTheLatestWordsAtItsWiderSizes() async throws {
+    @Test func liveHUDShowsTheLatestWordsWithoutWideningTheCompactBar() async throws {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
         h.defaults.set(false, forKey: "quickTranscriptionShortcutEnabled")
@@ -1683,7 +2166,7 @@ struct CompletionSynchronizerTests {
                     )
                     .environment(\.colorScheme, colorScheme)
                     let expected = minimized
-                        ? TranscriptionOverlayLayout.liveMinimizedSize : TranscriptionOverlayLayout.liveExpandedSize
+                        ? NSSize(width: 440, height: 60) : TranscriptionOverlayLayout.liveExpandedSize
                     let hostingView = NSHostingView(rootView: view)
                     hostingView.appearance = NSAppearance(named: colorScheme == .light ? .aqua : .darkAqua)
                     let window = NSWindow(
@@ -1716,7 +2199,23 @@ struct CompletionSynchronizerTests {
         await controller.cancelListening()
     }
 
-    @Test func recoveryErrorHUDKeepsCaptureControlsAndRestoresItsOriginalSizeAfterDismissal() async throws {
+    private func recordHUD(_ view: TranscriptionOverlay, size: NSSize, appearance: ColorScheme, name: String) throws {
+        let hostingView = NSHostingView(rootView: view.environment(\.colorScheme, appearance))
+        hostingView.appearance = NSAppearance(named: appearance == .light ? .aqua : .darkAqua)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        #expect(hostingView.fittingSize == size)
+        let bitmap = try #require(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
+        hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
+        let data = try #require(bitmap.representation(using: .png, properties: [:]))
+        Attachment.record(data, named: "hud-\(name)-\(appearance).png")
+    }
+
+    @Test func recoveryErrorHUDLeavesNewDictationCompactAndShowsTechnicalDetailsOnlyOnRequest() async throws {
         let h = harness()
         defer { h.defaults.removePersistentDomain(forName: h.suite) }
         h.defaults.set(false, forKey: "quickTranscriptionShortcutEnabled")
@@ -1737,33 +2236,21 @@ struct CompletionSynchronizerTests {
             }
             controller.show(error)
             presentation.update(captureState: controller.captureState, hasError: true)
-            #expect(!presentation.isMinimized)
+            #expect(presentation.isMinimized)
             for colorScheme in [ColorScheme.light, .dark] {
                 let view = TranscriptionOverlay(
                     controller: controller, shortcut: shortcut, presentation: presentation
                 )
-                .environment(\.colorScheme, colorScheme)
-                let hostingView = NSHostingView(rootView: view)
-                hostingView.appearance = NSAppearance(named: colorScheme == .light ? .aqua : .darkAqua)
-                let window = NSWindow(
-                    contentRect: NSRect(origin: .zero, size: TranscriptionOverlayLayout.errorSize),
-                    styleMask: [.borderless], backing: .buffered, defer: false
+                try recordHUD(
+                    view, size: recording ? NSSize(width: 440, height: 60) : TranscriptionOverlayLayout.errorSize,
+                    appearance: colorScheme, name: recording ? "error-listening" : "error-idle"
                 )
-                window.contentView = hostingView
-                hostingView.layoutSubtreeIfNeeded()
-                #expect(hostingView.fittingSize == TranscriptionOverlayLayout.errorSize)
-                let bitmap = try #require(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
-                hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
-                let data = try #require(bitmap.representation(using: .png, properties: [:]))
-                Attachment.record(data, named: "hud-error-\(recording ? "listening" : "idle")-\(colorScheme).png")
-
-                controller.dismissError()
-                presentation.update(captureState: controller.captureState, hasError: false)
-                window.setContentSize(TranscriptionOverlayLayout.expandedSize)
-                hostingView.layoutSubtreeIfNeeded()
-                #expect(hostingView.fittingSize == TranscriptionOverlayLayout.expandedSize)
-                controller.show(error)
-                presentation.update(captureState: controller.captureState, hasError: true)
+                if !recording {
+                    presentation.setMinimized(false)
+                    try recordHUD(view, size: TranscriptionOverlayLayout.errorDetailsSize,
+                                  appearance: colorScheme, name: "error-details")
+                    presentation.setMinimized(true)
+                }
             }
             if recording {
                 #expect(controller.captureState == .listening)

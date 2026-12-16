@@ -4,44 +4,57 @@ import Foundation
 @MainActor
 final class GlobalHotKey {
     enum HotKeyError: LocalizedError {
-        case registrationFailed(OSStatus)
+        case registrationFailed(String, OSStatus)
 
         var errorDescription: String? {
             switch self {
-            case .registrationFailed(let status):
-                return "The ⇧⌘Space shortcut could not be registered (error \(status))."
+            case .registrationFailed(let shortcut, let status):
+                return "Cannot register \(shortcut) (error \(status)). Choose another shortcut."
             }
         }
     }
 
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    private var isDown = false
     private let action: @MainActor () -> Void
 
     init(
         keyCode: UInt32,
         modifiers: UInt32,
+        displayName: String,
         action: @escaping @MainActor () -> Void
     ) throws {
         self.action = action
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
+        var types = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, context in
-                guard let context else { return noErr }
+            { _, event, context in
+                guard let event, let context else { return OSStatus(eventNotHandledErr) }
+                var id = EventHotKeyID()
+                guard GetEventParameter(
+                    event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                    nil, MemoryLayout<EventHotKeyID>.size, nil, &id
+                ) == noErr, id.signature == GlobalHotKey.signature, id.id == 1 else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 let instance = Unmanaged<GlobalHotKey>.fromOpaque(context).takeUnretainedValue()
-                Task { @MainActor in instance.action() }
+                let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+                MainActor.assumeIsolated {
+                    guard instance.isDown != pressed else { return }
+                    instance.isDown = pressed
+                    if pressed { instance.action() }
+                }
                 return noErr
             },
-            1,
-            &eventType,
+            types.count,
+            &types,
             Unmanaged.passUnretained(self).toOpaque(),
             &handler
         )
-        guard status == noErr else { throw HotKeyError.registrationFailed(status) }
+        guard status == noErr else { throw HotKeyError.registrationFailed(displayName, status) }
 
         let identifier = EventHotKeyID(signature: Self.signature, id: 1)
         let registration = RegisterEventHotKey(
@@ -53,8 +66,7 @@ final class GlobalHotKey {
             &hotKey
         )
         guard registration == noErr else {
-            if let handler { RemoveEventHandler(handler) }
-            throw HotKeyError.registrationFailed(registration)
+            throw HotKeyError.registrationFailed(displayName, registration)
         }
     }
 
@@ -63,5 +75,5 @@ final class GlobalHotKey {
         if let handler { RemoveEventHandler(handler) }
     }
 
-    private static let signature: OSType = 0x5650_5452
+    nonisolated private static let signature: OSType = 0x5650_5452
 }

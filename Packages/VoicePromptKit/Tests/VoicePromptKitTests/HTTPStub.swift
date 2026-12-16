@@ -7,12 +7,14 @@ final class HTTPStub: @unchecked Sendable {
     static let shared = HTTPStub()
     private let lock = NSLock()
     private var responses: [(Int, String)] = []
+    private var pathResponses: [String: [(Int, String)]] = [:]
     private var requests: [URLRequest] = []
     private var requestBodies: [Data] = []
 
-    func configure(_ responses: [(Int, String)]) {
+    func configure(_ responses: [(Int, String)], byPath: [String: [(Int, String)]] = [:]) {
         lock.withLock {
             self.responses = responses
+            pathResponses = byPath
             requests = []
             requestBodies = []
         }
@@ -25,6 +27,12 @@ final class HTTPStub: @unchecked Sendable {
         try lock.withLock {
             requests.append(request)
             requestBodies.append(Self.body(for: request))
+            if let path = request.url?.path, pathResponses[path] != nil {
+                guard let response = pathResponses[path]?.first else { throw URLError(.resourceUnavailable) }
+                pathResponses[path]?.removeFirst()
+                if response.0 == 0 { throw URLError(.notConnectedToInternet) }
+                return (response.0, Data(response.1.utf8))
+            }
             guard !responses.isEmpty else { throw URLError(.resourceUnavailable) }
             let (status, body) = responses.removeFirst()
             if status == 0 { throw URLError(.notConnectedToInternet) }

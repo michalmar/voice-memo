@@ -86,6 +86,19 @@ struct MeetingTranscriptWindow {
         )
     }
 
+    /// Unlike live catch-up, Stop must analyze the whole remaining tail, oldest batch first.
+    mutating func nextFinalSnapshot(now: Date) -> MeetingTranscriptSnapshot? {
+        guard let first = pending.first else { return nil }
+        let text = Self.joined(pending)
+        let batch = text.prefix(Self.maximumNewCharacters)
+        guard batch.endIndex < text.endIndex else { return nextSnapshot(now: now, force: true) }
+        let split = batch.lastIndex(of: " ") ?? batch.endIndex
+        let remainder = Segment(text: String(text[split...]), time: pending.last?.time ?? now)
+        pending = [Segment(text: String(text[..<split]), time: first.time)]
+        defer { pending.append(remainder) }
+        return nextSnapshot(now: now, force: true)
+    }
+
     /// Marks the snapshot's new text as analyzed and, when Luna returned a digest, drops the folded-in text.
     mutating func commit(_ snapshot: MeetingTranscriptSnapshot, digest newDigest: String?) {
         let count = min(snapshot.pendingCount, pending.count)
@@ -147,9 +160,12 @@ struct MeetingLedger {
     static let maximumDismissed = 40
 
     private(set) var items: [MeetingInsight] = []
-    /// Texts of items the user deleted, so Luna does not suggest them again.
-    private(set) var dismissed: [String] = []
+    private var deleted: [(index: Int, item: MeetingInsight)] = []
     private var issuedIDs: [MeetingInsightKind: Int] = [:]
+
+    /// Bound the prompt, not the record of what the user removed during this meeting.
+    var dismissed: [String] { deleted.suffix(Self.maximumDismissed).map(\.item.text) }
+    var canUndoDeletion: Bool { !deleted.isEmpty }
 
     /// The items sent with a request: all of them, or every open item plus the most recent resolved ones.
     var requestItems: [MeetingInsight] {
@@ -170,7 +186,7 @@ struct MeetingLedger {
                 let key = Self.key(text)
                 guard !text.isEmpty,
                       !items.contains(where: { Self.key($0.text) == key }),
-                      !dismissed.contains(where: { Self.key($0) == key })
+                      !deleted.contains(where: { Self.key($0.item.text) == key })
                 else { continue }
                 let number = (issuedIDs[kind] ?? 0) + 1
                 issuedIDs[kind] = number
@@ -179,9 +195,11 @@ struct MeetingLedger {
                 changed.insert(id)
             case let .update(id, text):
                 let text = Self.normalized(text)
+                let key = Self.key(text)
                 guard !text.isEmpty,
                       let index = items.firstIndex(where: { $0.id == id }),
-                      items[index].text != text
+                      items[index].text != text,
+                      !deleted.contains(where: { Self.key($0.item.text) == key })
                 else { continue }
                 items[index].text = text
                 changed.insert(id)
@@ -201,10 +219,12 @@ struct MeetingLedger {
 
     mutating func delete(id: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        dismissed.append(items.remove(at: index).text)
-        if dismissed.count > Self.maximumDismissed {
-            dismissed.removeFirst(dismissed.count - Self.maximumDismissed)
-        }
+        deleted.append((index, items.remove(at: index)))
+    }
+
+    mutating func undoDeletion() {
+        guard let deletion = deleted.popLast() else { return }
+        items.insert(deletion.item, at: deletion.index)
     }
 
     private static func normalized(_ text: String) -> String {
